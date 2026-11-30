@@ -70,6 +70,13 @@ from marketing_inbox.api import (
     initialize_marketing_inbox,
 )
 
+from automation_api import (
+    router as automation_router,
+    initialize_automations,
+)
+
+
+
 import marketing_inbox.media
 
 from marketing_inbox.actions import initialize_marketing_actions
@@ -152,6 +159,8 @@ async def lifespan(app: FastAPI):
 
     await asyncio.to_thread(initialize_marketing_actions)
 
+    await asyncio.to_thread(initialize_automations)
+
     worker = asyncio.create_task(worker_loop())
 
     campaign_worker = asyncio.create_task(campaign_worker_loop())
@@ -225,6 +234,7 @@ app.include_router(campaign_reports_router)
 app.include_router(marketing_inbox_router)
 app.include_router(contacts_manage_router)
 app.include_router(overview_router)
+app.include_router(automation_router)
 
 
 @app.get("/")
