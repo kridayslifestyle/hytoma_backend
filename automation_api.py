@@ -973,7 +973,7 @@ def queue_due_automation(mode):
             RETURNING id
 
         """, (
-            f"Follow-up #{a['id']}: {a['name']}",
+            f"Follow-up {a['step_no']}/{a['total_steps']}: {a['name']}",
             str(t["id"]),
             t["name"],
             t["language"],
@@ -1081,3 +1081,122 @@ def check_automation_recipient(
         if cur.fetchone()
         else "skip"
     )
+
+
+
+@router.get("/preview")
+def preview_automation(
+    source_id: int,
+    condition: Literal["delivered", "read"] = "delivered",
+    short_delay: bool = False,
+):
+    from campaigns.bulk import (
+        eligible_contact,
+        mode_limit,
+        mode_enabled,
+    )
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute(
+            "SELECT * FROM marketing_campaigns WHERE id=%s",
+            (source_id,),
+        )
+
+        source = cur.fetchone()
+
+        if (
+            not source
+            or source["status"] != "completed"
+            or not source["finished_at"]
+        ):
+            raise HTTPException(
+                409, "Select a completed campaign."
+            )
+
+        mode = source["send_mode"]
+
+        if short_delay:
+            if not is_internal_test_campaign(cur, source_id):
+                raise HTTPException(
+                    403,
+                    "Short delays require internal test contacts.",
+                )
+
+            mode = "pilot"
+
+        cur.execute(
+            """
+            SELECT
+                c.id,
+                c.phone,
+                c.consent_status,
+                c.archived_at,
+                FALSE AS blocked,
+                r.send_status,
+                s.delivery_status,
+                COALESCE((
+            """
+            + ELIGIBILITY
+            + ROOT_CHECK
+            + """
+                ), FALSE) AS passes
+
+            FROM campaign_recipients r
+
+            JOIN contacts c
+                ON c.id = r.contact_id
+
+            LEFT JOIN whatsapp_message_statuses s
+                ON s.whatsapp_message_id = r.wamid
+
+            WHERE r.campaign_id = %s
+            """,
+            (condition, source_id, source_id),
+        )
+
+        rows = cur.fetchall()
+
+        counts = {
+            "eligible": 0,
+            "failed": 0,
+            "not_delivered": 0,
+            "not_read": 0,
+            "other_excluded": 0,
+        }
+
+        for row in rows:
+
+            if row["passes"] and eligible_contact(row, mode):
+                key = "eligible"
+
+            elif (
+                row["delivery_status"] == "failed"
+                or row["send_status"] == "rejected"
+            ):
+                key = "failed"
+
+            elif row["delivery_status"] not in (
+                "delivered",
+                "read",
+            ):
+                key = "not_delivered"
+
+            elif (
+                condition == "read"
+                and row["delivery_status"] != "read"
+            ):
+                key = "not_read"
+
+            else:
+                key = "other_excluded"
+
+            counts[key] += 1
+
+        return {
+            **counts,
+            "total": len(rows),
+            "mode": mode,
+            "mode_enabled": mode_enabled(mode),
+            "limit": mode_limit(mode),
+        }
