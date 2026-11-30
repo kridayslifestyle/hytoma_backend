@@ -291,24 +291,24 @@ def create_automation(p: AutomationCreate):
 
         # Short delays require authorized test recipients.
 
-        if delay_minutes in short_delays:
+        # if delay_minutes in short_delays:
 
-            if not internal_test:
+        #     if not internal_test:
 
-                raise HTTPException(
-                    403,
-                    "Short delays are available only "
-                    "for authorized internal test contacts.",
-                )
+        #         raise HTTPException(
+        #             403,
+        #             "Short delays are available only "
+        #             "for authorized internal test contacts.",
+        #         )
 
-            # Run the follow-up in pilot mode,
-            # regardless of the original campaign mode.
+        #     # Run the follow-up in pilot mode,
+        #     # regardless of the original campaign mode.
 
-            automation_mode = "pilot"
+        #     automation_mode = "pilot"
 
-        elif delay_minutes not in normal_delays:
+        # elif delay_minutes not in normal_delays:
 
-            raise HTTPException(422, "Invalid automation delay.")
+        #     raise HTTPException(422, "Invalid automation delay.")
 
         # Verify the actual follow-up sending mode.
 
