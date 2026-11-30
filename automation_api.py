@@ -11,7 +11,14 @@ from auth import require_admin
 from db import db_connect
 from campaigns.api import eligible_templates
 from campaigns.content import requirements
-
+from campaigns.content import requirements
+from automation_media import (
+    initialize_automation_media,
+    upload_automation_media,
+    claim_step_media,
+    prepare_step_media,
+    attach_step_media,
+)
 
 router = APIRouter(
     prefix="/admin/automations",
@@ -19,10 +26,16 @@ router = APIRouter(
     dependencies=[Depends(require_admin)],
 )
 
+router.post(
+    "/media",
+    status_code=201,
+)(upload_automation_media)
+
 
 # =========================================================
 # DATABASE INITIALIZATION
 # =========================================================
+
 
 def initialize_automations():
 
@@ -30,7 +43,6 @@ def initialize_automations():
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS marketing_automations (
-
                 id BIGSERIAL PRIMARY KEY,
 
                 name TEXT NOT NULL,
@@ -63,30 +75,32 @@ def initialize_automations():
             );
         """)
 
-        # Non-destructive upgrade for multi-step workflows.
-
         cur.execute("""
             ALTER TABLE marketing_automations
 
-                ADD COLUMN IF NOT EXISTS
-                    root_source_id BIGINT
+                ADD COLUMN IF NOT EXISTS root_source_id BIGINT
                     REFERENCES marketing_campaigns(id),
 
-                ADD COLUMN IF NOT EXISTS
-                    step_no INTEGER NOT NULL DEFAULT 1,
+                ADD COLUMN IF NOT EXISTS step_no INTEGER
+                    NOT NULL DEFAULT 1,
 
-                ADD COLUMN IF NOT EXISTS
-                    total_steps INTEGER NOT NULL DEFAULT 1,
+                ADD COLUMN IF NOT EXISTS total_steps INTEGER
+                    NOT NULL DEFAULT 1,
 
-                ADD COLUMN IF NOT EXISTS
-                    remaining_steps JSONB NOT NULL
-                    DEFAULT '[]'::jsonb;
+                ADD COLUMN IF NOT EXISTS remaining_steps JSONB
+                    NOT NULL DEFAULT '[]'::jsonb,
+
+                ADD COLUMN IF NOT EXISTS template_values JSONB
+                    NOT NULL DEFAULT '{}'::jsonb;
         """)
+
+        initialize_automation_media(cur)
 
 
 # =========================================================
 # AUTOMATION ENABLED
 # =========================================================
+
 
 def automation_enabled():
 
@@ -94,13 +108,15 @@ def automation_enabled():
         os.getenv(
             "MARKETING_AUTOMATION_ENABLED",
             "",
-        ).lower() == "true"
+        ).lower()
+        == "true"
     )
 
 
 # =========================================================
 # INTERNAL TEST VALIDATION
 # =========================================================
+
 
 def is_internal_test_campaign(cur, campaign_id):
 
@@ -109,7 +125,8 @@ def is_internal_test_campaign(cur, campaign_id):
         mode_limit,
     )
 
-    cur.execute("""
+    cur.execute(
+        """
         SELECT c.phone
 
         FROM campaign_recipients r
@@ -119,7 +136,9 @@ def is_internal_test_campaign(cur, campaign_id):
 
         WHERE r.campaign_id = %s
 
-    """, (campaign_id,))
+    """,
+        (campaign_id,),
+    )
 
     rows = cur.fetchall()
 
@@ -129,10 +148,7 @@ def is_internal_test_campaign(cur, campaign_id):
         rows
         and allowed
         and len(rows) <= mode_limit("pilot")
-        and all(
-            r["phone"] in allowed
-            for r in rows
-        )
+        and all(r["phone"] in allowed for r in rows)
     )
 
 
@@ -140,18 +156,26 @@ def is_internal_test_campaign(cur, campaign_id):
 # REQUEST MODELS
 # =========================================================
 
+
 class FollowupStep(BaseModel):
 
     template_id: str
 
-    condition: Literal[
-        "delivered",
-        "read"
-    ] = "delivered"
+    condition: Literal["delivered", "read"] = "delivered"
 
     delay_minutes: int = Field(
         ge=10,
         le=10080,
+    )
+
+    values: dict[str, str] = Field(
+        default_factory=dict,
+        max_length=50,
+    )
+
+    media_asset_id: str | None = Field(
+        default=None,
+        max_length=36,
     )
 
 
@@ -168,10 +192,7 @@ class AutomationCreate(BaseModel):
 
     template_id: str | None = None
 
-    condition: Literal[
-        "delivered",
-        "read"
-    ] = "delivered"
+    condition: Literal["delivered", "read"] = "delivered"
 
     delay_minutes: int | None = Field(
         default=None,
@@ -199,6 +220,7 @@ class AutomationCreate(BaseModel):
 # =========================================================
 # LIST AUTOMATIONS
 # =========================================================
+
 
 @router.get("")
 def list_automations():
@@ -270,11 +292,9 @@ def list_automations():
 
         for source in sources:
 
-            source["internal_test"] = (
-                is_internal_test_campaign(
-                    cur,
-                    source["id"],
-                )
+            source["internal_test"] = is_internal_test_campaign(
+                cur,
+                source["id"],
             )
 
         return {
@@ -288,6 +308,7 @@ def list_automations():
 # CREATE MULTI-STEP AUTOMATION
 # =========================================================
 
+
 @router.post("", status_code=201)
 def create_automation(p: AutomationCreate):
 
@@ -295,17 +316,11 @@ def create_automation(p: AutomationCreate):
 
     if not p.confirmed or not p.name.strip():
 
-        raise HTTPException(
-            422,
-            "Confirm the follow-up and enter a name."
-        )
+        raise HTTPException(422, "Confirm the follow-up and enter a name.")
 
     if not automation_enabled():
 
-        raise HTTPException(
-            403,
-            "Automation sending is disabled."
-        )
+        raise HTTPException(403, "Automation sending is disabled.")
 
     # Resolve new or legacy workflow configuration.
 
@@ -322,17 +337,21 @@ def create_automation(p: AutomationCreate):
         )
 
         allowed = {
-            10, 30, 60,
-            1440, 2880, 4320,
-            5760, 7200, 8640, 10080,
+            10,
+            30,
+            60,
+            1440,
+            2880,
+            4320,
+            5760,
+            7200,
+            8640,
+            10080,
         }
 
         if not p.template_id or delay not in allowed:
 
-            raise HTTPException(
-                422,
-                "Select a valid template and delay."
-            )
+            raise HTTPException(422, "Select a valid template and delay.")
 
         steps = [
             FollowupStep(
@@ -344,41 +363,68 @@ def create_automation(p: AutomationCreate):
 
     # Validate every approved template.
 
-    templates = {
-        str(t.get("id")): t
-        for t in eligible_templates()
-    }
+    templates = {str(t.get("id")): t for t in eligible_templates()}
+
+    saved = []
+
+    for step in steps:
+
+        t = templates.get(step.template_id)
+
+        if not t:
+            raise HTTPException(
+                422,
+                "Choose approved marketing templates.",
+            )
+
+        req = requirements(t)
+
+        values = {key: value.strip() for key, value in step.values.items()}
+
+        if set(values) != set(req["fields"]) or any(
+            not v or len(v) > 500 or any(ord(c) < 32 for c in v)
+            for v in values.values()
+        ):
+            raise HTTPException(
+                422,
+                "Enter all required template variables " "(1–500 characters).",
+            )
+
+        saved.append(
+            {
+                "template": t,
+                "condition": step.condition,
+                "delay": step.delay_minutes,
+                "values": values,
+                "media_asset_id": step.media_asset_id,
+            }
+        )
 
     saved_steps = []
 
     for step in steps:
 
-        template = templates.get(
-            step.template_id
-        )
+        template = templates.get(step.template_id)
 
         if not template:
 
-            raise HTTPException(
-                422,
-                "Choose approved marketing templates."
-            )
+            raise HTTPException(422, "Choose approved marketing templates.")
 
         req = requirements(template)
 
         if req["media_required"] or req["fields"]:
 
             raise HTTPException(
-                422,
-                "Only templates without media "
-                "or variables are supported."
+                422, "Only templates without media " "or variables are supported."
             )
 
-        saved_steps.append({
-            "template": template,
-            "condition": step.condition,
-            "delay": step.delay_minutes,
-        })
+        saved_steps.append(
+            {
+                "template": template,
+                "condition": step.condition,
+                "delay": step.delay_minutes,
+            }
+        )
 
     # Validate all delays.
 
@@ -398,23 +444,16 @@ def create_automation(p: AutomationCreate):
         10080,
     }
 
-    if any(
-        step["delay"] not in
-        (short_delays | normal_delays)
+    if any(step["delay"] not in (short_delays | normal_delays) for step in saved_steps):
 
-        for step in saved_steps
-    ):
-
-        raise HTTPException(
-            422,
-            "Invalid automation delay."
-        )
+        raise HTTPException(422, "Invalid automation delay.")
 
     with db_connect() as conn, conn.cursor() as cur:
 
         # Verify source campaign.
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT *
 
             FROM marketing_campaigns
@@ -423,30 +462,21 @@ def create_automation(p: AutomationCreate):
 
             FOR UPDATE
 
-        """, (p.source_id,))
+        """,
+            (p.source_id,),
+        )
 
         source = cur.fetchone()
 
-        if (
-            not source
-            or source["status"] != "completed"
-            or not source["finished_at"]
-        ):
+        if not source or source["status"] != "completed" or not source["finished_at"]:
 
-            raise HTTPException(
-                409,
-                "Select a completed campaign."
-            )
+            raise HTTPException(409, "Select a completed campaign.")
 
         mode = source["send_mode"]
 
         # Short delays require internal test eligibility.
 
-        if any(
-            step["delay"] in short_delays
-
-            for step in saved_steps
-        ):
+        if any(step["delay"] in short_delays for step in saved_steps):
 
             if not is_internal_test_campaign(
                 cur,
@@ -454,106 +484,93 @@ def create_automation(p: AutomationCreate):
             ):
 
                 raise HTTPException(
-                    403,
-                    "Short delays require authorized "
-                    "internal test contacts."
+                    403, "Short delays require authorized " "internal test contacts."
                 )
 
             # Entire sequence runs in pilot mode.
 
             mode = "pilot"
 
-        if (
-            mode not in ("pilot", "production")
-            or not mode_enabled(mode)
-        ):
+        if mode not in ("pilot", "production") or not mode_enabled(mode):
 
-            raise HTTPException(
-                403,
-                "Selected sending mode is disabled."
-            )
+            raise HTTPException(403, "Selected sending mode is disabled.")
 
         # Prevent external duplicate chains.
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT 1
 
             FROM marketing_automations
 
             WHERE child_id = %s
 
-        """, (p.source_id,))
+        """,
+            (p.source_id,),
+        )
 
         if cur.fetchone():
 
             raise HTTPException(
-                409,
-                "Select an original campaign, "
-                "not a generated follow-up."
+                409, "Select an original campaign, " "not a generated follow-up."
             )
 
         # Save first step and remaining sequence.
 
-        first = saved_steps[0]
+        first = saved[0]
 
-        cur.execute("""
+        cur.execute(
+            """
             INSERT INTO marketing_automations (
-
                 name,
                 source_id,
                 template_snapshot,
                 condition,
                 mode,
                 due_at,
-
                 root_source_id,
                 step_no,
                 total_steps,
-                remaining_steps
+                remaining_steps,
+                template_values
             )
-
             VALUES (
-                %s,
-                %s,
-                %s,
-                %s,
-                %s,
+                %s, %s, %s, %s, %s,
                 NOW() + %s,
-
-                %s,
-                1,
-                %s,
-                %s
+                %s, 1, %s, %s, %s
             )
 
             ON CONFLICT(source_id) DO NOTHING
 
             RETURNING id
-
-        """, (
-            p.name.strip(),
-            p.source_id,
-            Jsonb(first["template"]),
-            first["condition"],
-            mode,
-            timedelta(
-                minutes=first["delay"]
+            """,
+            (
+                p.name.strip(),
+                p.source_id,
+                Jsonb(first["template"]),
+                first["condition"],
+                mode,
+                timedelta(minutes=first["delay"]),
+                p.source_id,
+                len(saved),
+                Jsonb(saved[1:]),
+                Jsonb(first["values"]),
             ),
-
-            p.source_id,
-            len(saved_steps),
-            Jsonb(saved_steps[1:]),
-        ))
+        )
 
         row = cur.fetchone()
 
         if not row:
-
             raise HTTPException(
                 409,
-                "An automation already exists "
-                "for this campaign."
+                "An automation already exists " "for this campaign.",
             )
+
+        claim_step_media(
+            cur,
+            p.source_id,
+            saved,
+        )
 
         return row
 
@@ -562,12 +579,14 @@ def create_automation(p: AutomationCreate):
 # CANCEL WAITING STEP
 # =========================================================
 
+
 @router.post("/{rule_id}/cancel")
 def cancel_automation(rule_id: int):
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE marketing_automations
 
             SET state = 'cancelled'
@@ -578,19 +597,19 @@ def cancel_automation(rule_id: int):
 
             RETURNING id
 
-        """, (rule_id,))
+        """,
+            (rule_id,),
+        )
 
         if not cur.fetchone():
 
             raise HTTPException(
                 409,
                 "Only waiting steps can be cancelled. "
-                "Manage running sends in Campaign Manager."
+                "Manage running sends in Campaign Manager.",
             )
 
-    return {
-        "state": "cancelled"
-    }
+    return {"state": "cancelled"}
 
 
 # =========================================================
@@ -708,12 +727,12 @@ ROOT_CHECK = """
 # ADVANCE TO NEXT FOLLOW-UP STEP
 # =========================================================
 
+
 def advance_sequence(cur, mode):
 
-    cur.execute("""
-        SELECT
-            a.*,
-            c.finished_at
+    cur.execute(
+        """
+        SELECT a.*, c.finished_at
 
         FROM marketing_automations a
 
@@ -721,33 +740,26 @@ def advance_sequence(cur, mode):
             ON c.id = a.child_id
 
         WHERE a.state = 'queued'
+        AND a.mode = %s
+        AND c.status = 'completed'
+        AND c.finished_at IS NOT NULL
 
-          AND a.mode = %s
+        AND jsonb_array_length(a.remaining_steps) > 0
 
-          AND c.status = 'completed'
-
-          AND c.finished_at IS NOT NULL
-
-          AND jsonb_array_length(
-              a.remaining_steps
-          ) > 0
-
-          AND NOT EXISTS (
-
-              SELECT 1
-
-              FROM marketing_automations n
-
-              WHERE n.source_id = a.child_id
-          )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM marketing_automations n
+            WHERE n.source_id = a.child_id
+        )
 
         ORDER BY a.id
 
         LIMIT 1
 
         FOR UPDATE OF a SKIP LOCKED
-
-    """, (mode,))
+        """,
+        (mode,),
+    )
 
     a = cur.fetchone()
 
@@ -756,54 +768,49 @@ def advance_sequence(cur, mode):
 
     step, *rest = a["remaining_steps"]
 
-    # Start next delay when previous campaign completed.
-
-    next_due = (
-        a["finished_at"]
-        + timedelta(minutes=step["delay"])
-    )
-
-    cur.execute("""
+    cur.execute(
+        """
         INSERT INTO marketing_automations (
-
             name,
             source_id,
             template_snapshot,
             condition,
             mode,
             due_at,
-
             root_source_id,
             step_no,
             total_steps,
-            remaining_steps
+            remaining_steps,
+            template_values
         )
 
         VALUES (
             %s, %s, %s, %s, %s, %s,
-            %s, %s, %s, %s
+            %s, %s, %s, %s, %s
         )
 
         ON CONFLICT(source_id) DO NOTHING
-
-    """, (
-        a["name"],
-        a["child_id"],
-        Jsonb(step["template"]),
-        step["condition"],
-        mode,
-        next_due,
-
-        a["root_source_id"] or a["source_id"],
-        a["step_no"] + 1,
-        a["total_steps"],
-        Jsonb(rest),
-    ))
+        """,
+        (
+            a["name"],
+            a["child_id"],
+            Jsonb(step["template"]),
+            step["condition"],
+            mode,
+            a["finished_at"] + timedelta(minutes=step["delay"]),
+            a["root_source_id"] or a["source_id"],
+            a["step_no"] + 1,
+            a["total_steps"],
+            Jsonb(rest),
+            Jsonb(step.get("values", {})),
+        ),
+    )
 
 
 # =========================================================
 # PROCESS DUE AUTOMATION
 # =========================================================
+
 
 def queue_due_automation(mode):
 
@@ -823,7 +830,8 @@ def queue_due_automation(mode):
 
         # Find the next due automation.
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT *
 
             FROM marketing_automations
@@ -840,40 +848,41 @@ def queue_due_automation(mode):
 
             FOR UPDATE SKIP LOCKED
 
-        """, (mode,))
+        """,
+            (mode,),
+        )
 
         a = cur.fetchone()
 
         if not a:
             return
 
-        cur.execute(
-            "SELECT NOW() AS now"
-        )
+        cur.execute("SELECT NOW() AS now")
 
         now = cur.fetchone()["now"]
 
         # Prevent stale automatic sends after downtime.
 
-        if (
-            now - a["due_at"]
-            > timedelta(hours=24)
-        ):
+        if now - a["due_at"] > timedelta(hours=24):
 
-            cur.execute("""
+            cur.execute(
+                """
                 UPDATE marketing_automations
 
                 SET state = 'review'
 
                 WHERE id = %s
 
-            """, (a["id"],))
+            """,
+                (a["id"],),
+            )
 
             return
 
         # Select currently eligible recipients.
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT
                 c.id,
                 c.phone,
@@ -891,24 +900,15 @@ def queue_due_automation(mode):
 
             WHERE r.campaign_id = %s
 
-            AND """ + ELIGIBILITY
-
-            + ROOT_CHECK
-
-            + " ORDER BY c.id",
-
+            AND """ + ELIGIBILITY + ROOT_CHECK + " ORDER BY c.id",
             (
                 a["source_id"],
                 a["condition"],
                 a["root_source_id"] or a["source_id"],
-            )
+            ),
         )
 
-        rows = [
-            r for r in cur.fetchall()
-
-            if eligible_contact(r, mode)
-        ]
+        rows = [r for r in cur.fetchall() if eligible_contact(r, mode)]
 
         # Check recipient limits.
 
@@ -926,17 +926,20 @@ def queue_due_automation(mode):
 
         if state != "queued":
 
-            cur.execute("""
+            cur.execute(
+                """
                 UPDATE marketing_automations
 
                 SET state = %s
 
                 WHERE id = %s
 
-            """, (
-                state,
-                a["id"],
-            ))
+            """,
+                (
+                    state,
+                    a["id"],
+                ),
+            )
 
             return
 
@@ -944,9 +947,26 @@ def queue_due_automation(mode):
 
         t = a["template_snapshot"]
 
-        cur.execute("""
-            INSERT INTO marketing_campaigns (
+        try:
 
+            media = prepare_step_media(cur, a)
+
+        except HTTPException:
+
+            cur.execute(
+                """
+                UPDATE marketing_automations
+                SET state = 'review'
+                WHERE id = %s
+                """,
+                (a["id"],),
+            )
+
+            return
+
+        cur.execute(
+            """
+            INSERT INTO marketing_campaigns (
                 name,
                 template_id,
                 template_name,
@@ -955,72 +975,75 @@ def queue_due_automation(mode):
                 audience_filters,
                 status,
                 started_at,
-                send_mode
+                send_mode,
+                template_values
             )
 
             VALUES (
-                %s,
-                %s,
-                %s,
-                %s,
-                %s,
-                %s,
-                'running',
-                NOW(),
-                %s
+                %s, %s, %s, %s, %s, %s,
+                'running', NOW(), %s, %s
             )
 
             RETURNING id
-
-        """, (
-            f"Follow-up {a['step_no']}/{a['total_steps']}: {a['name']}",
-            str(t["id"]),
-            t["name"],
-            t["language"],
-            Jsonb(t),
-
-            Jsonb({
-                "contact_types": [],
-                "location": "",
-                "tag": "",
-            }),
-
-            mode,
-        ))
+            """,
+            (
+                (f"Follow-up " f"{a['step_no']}/{a['total_steps']}: " f"{a['name']}"),
+                str(t["id"]),
+                t["name"],
+                t["language"],
+                Jsonb(t),
+                Jsonb(
+                    {
+                        "contact_types": [],
+                        "location": "",
+                        "tag": "",
+                    }
+                ),
+                mode,
+                Jsonb(a["template_values"]),
+            ),
+        )
 
         child = cur.fetchone()["id"]
 
-        cur.executemany("""
+        attach_step_media(
+            cur,
+            child,
+            media,
+        )
+
+        cur.executemany(
+            """
             INSERT INTO campaign_recipients (
                 campaign_id,
                 contact_id
             )
 
             VALUES (%s, %s)
+            """,
+            [(child, r["id"]) for r in rows],
+        )
 
-        """, [
-            (child, r["id"])
-            for r in rows
-        ])
-
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE marketing_automations
 
-            SET
-                state = 'queued',
+            SET state = 'queued',
                 child_id = %s
 
             WHERE id = %s
-
-        """, (
-            child,
-            a["id"],
-        ))
+            """,
+            (
+                child,
+                a["id"],
+            ),
+        )
 
 
 # =========================================================
 # FINAL ELIGIBILITY CHECK BEFORE SEND
 # =========================================================
+
 
 def check_automation_recipient(
     cur,
@@ -1028,14 +1051,17 @@ def check_automation_recipient(
     contact_id,
 ):
 
-    cur.execute("""
+    cur.execute(
+        """
         SELECT *
 
         FROM marketing_automations
 
         WHERE child_id = %s
 
-    """, (campaign_id,))
+    """,
+        (campaign_id,),
+    )
 
     a = cur.fetchone()
 
@@ -1049,7 +1075,8 @@ def check_automation_recipient(
 
     # Recheck replies and eligibility just before sending.
 
-    cur.execute("""
+    cur.execute(
+        """
         SELECT 1
 
         FROM campaign_recipients r
@@ -1064,24 +1091,16 @@ def check_automation_recipient(
 
           AND r.contact_id = %s
 
-          AND """ + ELIGIBILITY
-
-          + ROOT_CHECK,
-
+          AND """ + ELIGIBILITY + ROOT_CHECK,
         (
             a["source_id"],
             contact_id,
             a["condition"],
             a["root_source_id"] or a["source_id"],
-        )
+        ),
     )
 
-    return (
-        "ok"
-        if cur.fetchone()
-        else "skip"
-    )
-
+    return "ok" if cur.fetchone() else "skip"
 
 
 @router.get("/preview")
@@ -1105,14 +1124,8 @@ def preview_automation(
 
         source = cur.fetchone()
 
-        if (
-            not source
-            or source["status"] != "completed"
-            or not source["finished_at"]
-        ):
-            raise HTTPException(
-                409, "Select a completed campaign."
-            )
+        if not source or source["status"] != "completed" or not source["finished_at"]:
+            raise HTTPException(409, "Select a completed campaign.")
 
         mode = source["send_mode"]
 
@@ -1170,10 +1183,7 @@ def preview_automation(
             if row["passes"] and eligible_contact(row, mode):
                 key = "eligible"
 
-            elif (
-                row["delivery_status"] == "failed"
-                or row["send_status"] == "rejected"
-            ):
+            elif row["delivery_status"] == "failed" or row["send_status"] == "rejected":
                 key = "failed"
 
             elif row["delivery_status"] not in (
@@ -1182,10 +1192,7 @@ def preview_automation(
             ):
                 key = "not_delivered"
 
-            elif (
-                condition == "read"
-                and row["delivery_status"] != "read"
-            ):
+            elif condition == "read" and row["delivery_status"] != "read":
                 key = "not_read"
 
             else:
