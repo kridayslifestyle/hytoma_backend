@@ -69,6 +69,44 @@ def automation_enabled():
     return os.getenv("MARKETING_AUTOMATION_ENABLED", "").lower() == "true"
 
 
+def is_internal_test_campaign(cur, campaign_id):
+
+    from campaigns.bulk import (
+        allowed_numbers,
+        mode_limit,
+    )
+
+    test_numbers = allowed_numbers()
+
+    if not test_numbers:
+        return False
+
+    cur.execute(
+        """
+        SELECT c.phone
+
+        FROM campaign_recipients r
+
+        JOIN contacts c
+            ON c.id = r.contact_id
+
+        WHERE r.campaign_id = %s
+
+    """,
+        (campaign_id,),
+    )
+
+    recipients = cur.fetchall()
+
+    if not recipients:
+        return False
+
+    if len(recipients) > mode_limit("pilot"):
+        return False
+
+    return all(row["phone"] in test_numbers for row in recipients)
+
+
 class AutomationCreate(BaseModel):
 
     name: str = Field(min_length=1, max_length=100)
@@ -148,9 +186,18 @@ def list_automations():
             LIMIT 200
         """)
 
+        sources = cur.fetchall()
+
+        for source in sources:
+
+            source["internal_test"] = is_internal_test_campaign(
+                cur,
+                source["id"],
+            )
+
         return {
             "rules": rules,
-            "sources": cur.fetchall(),
+            "sources": sources,
             "enabled": automation_enabled(),
         }
 
@@ -203,8 +250,76 @@ def create_automation(p: AutomationCreate):
         if not source or source["status"] != "completed" or not source["finished_at"]:
             raise HTTPException(409, "Select a completed campaign.")
 
-        if not mode_enabled(source["send_mode"]):
-            raise HTTPException(403, "Source campaign sending mode is disabled.")
+            # Resolve the selected delay.
+
+        if p.delay_minutes is not None:
+
+            delay_minutes = p.delay_minutes
+
+        elif p.delay_hours is not None:
+
+            delay_minutes = p.delay_hours * 60
+
+        else:
+
+            raise HTTPException(422, "Select an automation delay.")
+
+        internal_test = is_internal_test_campaign(
+            cur,
+            p.source_id,
+        )
+
+        short_delays = {
+            10,
+            30,
+            60,
+        }
+
+        normal_delays = {
+            1440,
+            2880,
+            4320,
+            5760,
+            7200,
+            8640,
+            10080,
+        }
+
+        # Default to the original campaign mode.
+
+        automation_mode = source["send_mode"]
+
+        # Short delays require authorized test recipients.
+
+        if delay_minutes in short_delays:
+
+            if not internal_test:
+
+                raise HTTPException(
+                    403,
+                    "Short delays are available only "
+                    "for authorized internal test contacts.",
+                )
+
+            # Run the follow-up in pilot mode,
+            # regardless of the original campaign mode.
+
+            automation_mode = "pilot"
+
+        elif delay_minutes not in normal_delays:
+
+            raise HTTPException(422, "Invalid automation delay.")
+
+        # Verify the actual follow-up sending mode.
+
+        if not mode_enabled(automation_mode):
+
+            raise HTTPException(
+                403,
+                f"{automation_mode.capitalize()} "
+                "sending mode is disabled. "
+                "Check Railway variables.",
+            )
 
             # Resolve automation delay
 
@@ -286,7 +401,7 @@ def create_automation(p: AutomationCreate):
                 p.source_id,
                 Jsonb(template),
                 p.condition,
-                source["send_mode"],
+                automation_mode,
                 timedelta(minutes=delay_minutes),
             ),
         )
