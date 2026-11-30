@@ -212,26 +212,52 @@ def create_automation(p: AutomationCreate):
 
     from campaigns.bulk import mode_enabled
 
+    # =====================================================
+    # BASIC VALIDATION
+    # =====================================================
+
     if not p.confirmed or not p.name.strip():
-        raise HTTPException(422, "Confirm the follow-up and enter a name.")
+        raise HTTPException(
+            422,
+            "Confirm the follow-up and enter a name."
+        )
 
     if not automation_enabled():
-        raise HTTPException(403, "Automation sending is disabled.")
+        raise HTTPException(
+            403,
+            "Automation sending is disabled."
+        )
+
+    # =====================================================
+    # TEMPLATE VALIDATION
+    # =====================================================
 
     template = next(
-        (t for t in eligible_templates() if str(t.get("id")) == p.template_id),
+        (
+            t for t in eligible_templates()
+            if str(t.get("id")) == p.template_id
+        ),
         None,
     )
 
     if not template:
-        raise HTTPException(422, "Choose an approved marketing template.")
+        raise HTTPException(
+            422,
+            "Choose an approved marketing template."
+        )
 
     req = requirements(template)
 
     if req["media_required"] or req["fields"]:
         raise HTTPException(
-            422, "This version supports templates without media or variables."
+            422,
+            "This version supports templates "
+            "without media or variables."
         )
+
+    # =====================================================
+    # DATABASE CONNECTION
+    # =====================================================
 
     with db_connect() as conn, conn.cursor() as cur:
 
@@ -241,28 +267,41 @@ def create_automation(p: AutomationCreate):
             FROM marketing_campaigns
             WHERE id = %s
             FOR UPDATE
-        """,
+            """,
             (p.source_id,),
         )
 
         source = cur.fetchone()
 
-        if not source or source["status"] != "completed" or not source["finished_at"]:
-            raise HTTPException(409, "Select a completed campaign.")
+        if (
+            not source
+            or source["status"] != "completed"
+            or not source["finished_at"]
+        ):
+            raise HTTPException(
+                409,
+                "Select a completed campaign."
+            )
 
-            # Resolve the selected delay.
+        # =================================================
+        # RESOLVE SELECTED DELAY
+        # =================================================
 
         if p.delay_minutes is not None:
-
             delay_minutes = p.delay_minutes
 
         elif p.delay_hours is not None:
-
             delay_minutes = p.delay_hours * 60
 
         else:
+            raise HTTPException(
+                422,
+                "Select an automation delay."
+            )
 
-            raise HTTPException(422, "Select an automation delay.")
+        # =================================================
+        # INTERNAL TEST ELIGIBILITY
+        # =================================================
 
         internal_test = is_internal_test_campaign(
             cur,
@@ -285,32 +324,44 @@ def create_automation(p: AutomationCreate):
             10080,
         }
 
-        # Default to the original campaign mode.
+        # Use source campaign mode by default.
 
         automation_mode = source["send_mode"]
 
-        # Short delays require authorized test recipients.
+        # =================================================
+        # SHORT DELAY VALIDATION
+        # =================================================
 
-        # if delay_minutes in short_delays:
+        if delay_minutes in short_delays:
 
-        #     if not internal_test:
+            if not internal_test:
+                raise HTTPException(
+                    403,
+                    "Short delays are available only "
+                    "for authorized internal test contacts."
+                )
 
-        #         raise HTTPException(
-        #             403,
-        #             "Short delays are available only "
-        #             "for authorized internal test contacts.",
-        #         )
+            # Authorized internal follow-ups must run
+            # in pilot mode.
 
-        #     # Run the follow-up in pilot mode,
-        #     # regardless of the original campaign mode.
+            automation_mode = "pilot"
 
-        #     automation_mode = "pilot"
+        elif delay_minutes not in normal_delays:
 
-        # elif delay_minutes not in normal_delays:
+            raise HTTPException(
+                422,
+                "Invalid automation delay."
+            )
 
-        #     raise HTTPException(422, "Invalid automation delay.")
+        # =================================================
+        # SENDING MODE VALIDATION
+        # =================================================
 
-        # Verify the actual follow-up sending mode.
+        if automation_mode not in ("pilot", "production"):
+            raise HTTPException(
+                422,
+                "Unsupported campaign mode."
+            )
 
         if not mode_enabled(automation_mode):
 
@@ -318,64 +369,32 @@ def create_automation(p: AutomationCreate):
                 403,
                 f"{automation_mode.capitalize()} "
                 "sending mode is disabled. "
-                "Check Railway variables.",
+                "Check Railway variables."
             )
 
-            # Resolve automation delay
-
-        if p.delay_minutes is not None:
-            delay_minutes = p.delay_minutes
-
-        elif p.delay_hours is not None:
-            delay_minutes = p.delay_hours * 60
-
-        else:
-            raise HTTPException(422, "Select an automation delay.")
-
-        # Production campaigns require at least 24 hours.
-
-        if source["send_mode"] == "production":
-            if delay_minutes < 1440:
-                raise HTTPException(
-                    422, "Production follow-ups require " "a minimum delay of 24 hours."
-                )
-
-        # Pilot campaigns support shorter testing delays.
-
-        elif source["send_mode"] == "pilot":
-
-            allowed_delays = {
-                10,
-                30,
-                60,
-                1440,
-                2880,
-                4320,
-                5760,
-                7200,
-                8640,
-                10080,
-            }
-
-            if delay_minutes not in allowed_delays:
-                raise HTTPException(422, "Invalid pilot automation delay.")
-
-        else:
-            raise HTTPException(422, "Unsupported campaign mode.")
+        # =================================================
+        # PREVENT UNSUPPORTED CHAINED FOLLOW-UPS
+        # =================================================
 
         cur.execute(
             """
             SELECT 1
             FROM marketing_automations
             WHERE child_id = %s
-        """,
+            """,
             (p.source_id,),
         )
 
         if cur.fetchone():
             raise HTTPException(
-                409, "Follow-up campaigns cannot be used as sources yet."
+                409,
+                "Follow-up campaigns cannot be "
+                "used as sources yet."
             )
+
+        # =================================================
+        # CREATE AUTOMATION
+        # =================================================
 
         cur.execute(
             """
@@ -387,15 +406,20 @@ def create_automation(p: AutomationCreate):
                 mode,
                 due_at
             )
+
             VALUES (
-                %s, %s, %s, %s, %s, NOW() + %s
+                %s,
+                %s,
+                %s,
+                %s,
+                %s,
+                NOW() + %s
             )
 
             ON CONFLICT(source_id) DO NOTHING
 
             RETURNING id
-
-        """,
+            """,
             (
                 p.name.strip(),
                 p.source_id,
@@ -409,7 +433,11 @@ def create_automation(p: AutomationCreate):
         row = cur.fetchone()
 
         if not row:
-            raise HTTPException(409, "An automation already exists for this campaign.")
+            raise HTTPException(
+                409,
+                "An automation already exists "
+                "for this campaign."
+            )
 
         return row
 
