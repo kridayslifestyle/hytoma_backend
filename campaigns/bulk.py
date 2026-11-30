@@ -19,7 +19,6 @@ from campaigns.send_test import (
 )
 from whatsapp_service import send_whatsapp_payload
 
-
 router = APIRouter(
     prefix="/admin/campaigns",
     tags=["Campaign Queue"],
@@ -36,7 +35,8 @@ DAILY_MAX = 100
 def initialize_campaign_queue():
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
             ALTER TABLE marketing_campaigns
             DROP CONSTRAINT IF EXISTS
             marketing_campaigns_status_check;
@@ -92,32 +92,32 @@ def initialize_campaign_queue():
             ON campaign_recipients(wamid)
             WHERE wamid IS NOT NULL;
 
-        """, prepare=False)
+        """,
+            prepare=False,
+        )
 
 
 def allowed_numbers():
     return {
         n.strip().lstrip("+")
-        for n in os.getenv(
-            "CAMPAIGN_TEST_NUMBERS", ""
-        ).split(",")
+        for n in os.getenv("CAMPAIGN_TEST_NUMBERS", "").split(",")
         if n.strip()
     }
 
 
 def enabled():
-    return (
-        os.getenv(
-            "CAMPAIGN_BULK_ENABLED", ""
-        ).lower() == "true"
-    )
+    return os.getenv("CAMPAIGN_BULK_ENABLED", "").lower() == "true"
 
 
 def configured_mode():
-    return os.getenv(
-        "CAMPAIGN_SEND_MODE",
-        "pilot",
-    ).strip().lower()
+    return (
+        os.getenv(
+            "CAMPAIGN_SEND_MODE",
+            "pilot",
+        )
+        .strip()
+        .lower()
+    )
 
 
 def mode_enabled(mode):
@@ -130,18 +130,12 @@ def mode_enabled(mode):
 
     return (
         mode == "production"
-        and os.getenv(
-            "CAMPAIGN_PRODUCTION_ENABLED", ""
-        ).lower() == "true"
+        and os.getenv("CAMPAIGN_PRODUCTION_ENABLED", "").lower() == "true"
     )
 
 
 def mode_limit(mode):
-    return (
-        PRODUCTION_MAX
-        if mode == "production"
-        else PILOT_MAX
-    )
+    return PRODUCTION_MAX if mode == "production" else PILOT_MAX
 
 
 def eligible_contact(contact, mode):
@@ -150,30 +144,17 @@ def eligible_contact(contact, mode):
 
     return (
         contact["consent_status"] == "opted_in"
-
         and contact.get("archived_at") is None
-
         and not contact["blocked"]
-
-        and not (
-            phone.startswith("120255501")
-            and len(phone) == 11
-        )
-
-        and (
-            mode == "production"
-            or phone in allowed_numbers()
-        )
+        and not (phone.startswith("120255501") and len(phone) == 11)
+        and (mode == "production" or phone in allowed_numbers())
     )
 
 
 def validate_message(row):
 
     live = next(
-        (
-            t for t in eligible_templates()
-            if str(t.get("id")) == row["template_id"]
-        ),
+        (t for t in eligible_templates() if str(t.get("id")) == row["template_id"]),
         None,
     )
 
@@ -182,9 +163,7 @@ def validate_message(row):
         or live.get("name") != row["template_name"]
         or live.get("language") != row["template_language"]
         or signature(live.get("components", []))
-        != signature(
-            row["template_snapshot"].get("components", [])
-        )
+        != signature(row["template_snapshot"].get("components", []))
     ):
         raise HTTPException(
             409,
@@ -197,25 +176,20 @@ def validate_message(row):
 
         if component.get("sub_type") == "quick_reply":
 
-            component["parameters"][0]["payload"] = (
-                component["parameters"][0]["payload"].replace(
-                    "campaign_test:",
-                    "campaign:",
-                    1,
-                )
+            component["parameters"][0]["payload"] = component["parameters"][0][
+                "payload"
+            ].replace(
+                "campaign_test:",
+                "campaign:",
+                1,
             )
 
     verify_media(row)
 
     return {
         "name": row["template_name"],
-        "language": {
-            "code": row["template_language"]
-        },
-        **(
-            {"components": components}
-            if components else {}
-        ),
+        "language": {"code": row["template_language"]},
+        **({"components": components} if components else {}),
     }
 
 
@@ -286,23 +260,14 @@ def prepare_campaign(
             "Confirm the saved audience.",
         )
 
-    permitted = (
-        ("draft", "scheduled")
-        if scheduled_at
-        else ("draft",)
-    )
+    permitted = ("draft", "scheduled") if scheduled_at else ("draft",)
 
     if scheduled_at:
 
         now = datetime.now(timezone.utc)
 
-        if (
-            scheduled_at.tzinfo is None
-            or not (
-                now + timedelta(minutes=1)
-                <= scheduled_at
-                <= now + timedelta(days=7)
-            )
+        if scheduled_at.tzinfo is None or not (
+            now + timedelta(minutes=1) <= scheduled_at <= now + timedelta(days=7)
         ):
             raise HTTPException(
                 422,
@@ -314,10 +279,7 @@ def prepare_campaign(
 
         row = campaign_row(cur, campaign_id)
 
-    if (
-        row["status"] == "scheduled"
-        and row["send_mode"] != mode
-    ):
+    if row["status"] == "scheduled" and row["send_mode"] != mode:
         raise HTTPException(
             409,
             "Remove the existing schedule before changing mode.",
@@ -326,8 +288,7 @@ def prepare_campaign(
     if row["status"] not in permitted:
         raise HTTPException(
             409,
-            "Campaign cannot be launched or scheduled "
-            "in its current status.",
+            "Campaign cannot be launched or scheduled " "in its current status.",
         )
 
     validate_message(row)
@@ -360,7 +321,8 @@ def prepare_campaign(
                 "Campaign changed. Review again.",
             )
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT
                 c.phone,
                 c.consent_status,
@@ -381,7 +343,9 @@ def prepare_campaign(
             WHERE r.campaign_id=%s
             AND r.send_status='pending'
 
-        """, (campaign_id,))
+        """,
+            (campaign_id,),
+        )
 
         recipients = cur.fetchall()
 
@@ -395,10 +359,7 @@ def prepare_campaign(
                 "Recipient count changed or exceeds sending limit.",
             )
 
-        if any(
-            not eligible_contact(r, mode)
-            for r in recipients
-        ):
+        if any(not eligible_contact(r, mode) for r in recipients):
             raise HTTPException(
                 403,
                 "All recipients must be eligible and opted in "
@@ -407,7 +368,8 @@ def prepare_campaign(
 
         if scheduled_at:
 
-            cur.execute("""
+            cur.execute(
+                """
                 UPDATE marketing_campaigns
 
                 SET status='scheduled',
@@ -416,15 +378,18 @@ def prepare_campaign(
 
                 WHERE id=%s
 
-            """, (
-                scheduled_at,
-                mode,
-                campaign_id,
-            ))
+            """,
+                (
+                    scheduled_at,
+                    mode,
+                    campaign_id,
+                ),
+            )
 
         else:
 
-            cur.execute("""
+            cur.execute(
+                """
                 UPDATE marketing_campaigns
 
                 SET status='running',
@@ -434,17 +399,15 @@ def prepare_campaign(
 
                 WHERE id=%s
 
-            """, (
-                mode,
-                campaign_id,
-            ))
+            """,
+                (
+                    mode,
+                    campaign_id,
+                ),
+            )
 
     return {
-        "status": (
-            "scheduled"
-            if scheduled_at
-            else "running"
-        ),
+        "status": ("scheduled" if scheduled_at else "running"),
         "recipients": len(recipients),
         "scheduled_at": scheduled_at,
     }
@@ -487,7 +450,8 @@ def unschedule(
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE marketing_campaigns
 
             SET status='draft',
@@ -498,7 +462,9 @@ def unschedule(
 
             RETURNING id
 
-        """, (campaign_id,))
+        """,
+            (campaign_id,),
+        )
 
         if not cur.fetchone():
             raise HTTPException(
@@ -514,7 +480,8 @@ def pause(campaign_id: int):
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE marketing_campaigns
 
             SET status='paused'
@@ -524,7 +491,9 @@ def pause(campaign_id: int):
 
             RETURNING id
 
-        """, (campaign_id,))
+        """,
+            (campaign_id,),
+        )
 
         if not cur.fetchone():
             raise HTTPException(
@@ -561,7 +530,8 @@ def resume(
                 "Campaign sending mode is disabled.",
             )
 
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE marketing_campaigns
 
             SET status='running'
@@ -571,7 +541,9 @@ def resume(
 
             RETURNING id
 
-        """, (campaign_id,))
+        """,
+            (campaign_id,),
+        )
 
         if not cur.fetchone():
             raise HTTPException(
@@ -596,7 +568,8 @@ def cancel(
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE marketing_campaigns
 
             SET status='cancelled',
@@ -612,7 +585,9 @@ def cancel(
 
             RETURNING id
 
-        """, (campaign_id,))
+        """,
+            (campaign_id,),
+        )
 
         if not cur.fetchone():
             raise HTTPException(
@@ -620,7 +595,8 @@ def cancel(
                 "Campaign cannot be cancelled.",
             )
 
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE campaign_recipients
 
             SET send_status='cancelled'
@@ -628,7 +604,9 @@ def cancel(
             WHERE campaign_id=%s
             AND send_status='pending'
 
-        """, (campaign_id,))
+        """,
+            (campaign_id,),
+        )
 
     return {"status": "cancelled"}
 
@@ -643,7 +621,8 @@ def progress(campaign_id: int):
             campaign_id,
         )
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT
                 send_status,
                 COUNT(*) AS count
@@ -654,12 +633,11 @@ def progress(campaign_id: int):
 
             GROUP BY send_status
 
-        """, (campaign_id,))
+        """,
+            (campaign_id,),
+        )
 
-        counts = {
-            r["send_status"]: r["count"]
-            for r in cur.fetchall()
-        }
+        counts = {r["send_status"]: r["count"] for r in cur.fetchall()}
 
         cur.execute("""
             SELECT COUNT(*) AS n
@@ -675,11 +653,7 @@ def progress(campaign_id: int):
             DAILY_MAX - cur.fetchone()["n"],
         )
 
-    mode = (
-        configured_mode()
-        if row["status"] == "draft"
-        else row["send_mode"]
-    )
+    mode = configured_mode() if row["status"] == "draft" else row["send_mode"]
 
     return {
         "status": row["status"],
@@ -690,17 +664,14 @@ def progress(campaign_id: int):
         "sending_enabled": mode_enabled(mode),
         "max_recipients": mode_limit(mode),
         "pilot_enabled": mode_enabled("pilot"),
-        "daily_remaining": (
-            remaining
-            if mode == "production"
-            else None
-        ),
+        "daily_remaining": (remaining if mode == "production" else None),
     }
 
 
 def finish(cur, campaign_id):
 
-    cur.execute("""
+    cur.execute(
+        """
         UPDATE marketing_campaigns
 
         SET status='completed',
@@ -716,10 +687,12 @@ def finish(cur, campaign_id):
             AND send_status IN ('pending', 'sending')
         )
 
-    """, (
-        campaign_id,
-        campaign_id,
-    ))
+    """,
+        (
+            campaign_id,
+            campaign_id,
+        ),
+    )
 
 
 def process_campaign_once():
@@ -728,6 +701,11 @@ def process_campaign_once():
 
     if not mode_enabled(mode):
         return
+
+    from automation_api import (
+        queue_due_automation,
+        check_automation_recipient,
+    )
 
     with db_connect() as lock_conn, lock_conn.cursor() as guard:
 
@@ -742,6 +720,8 @@ def process_campaign_once():
 
         if not guard.fetchone()["locked"]:
             return
+
+        queue_due_automation(mode)
 
         with db_connect() as conn, conn.cursor() as cur:
 
@@ -759,14 +739,12 @@ def process_campaign_once():
                 RETURNING campaign_id
             """)
 
-            affected = {
-                r["campaign_id"]
-                for r in cur.fetchall()
-            }
+            affected = {r["campaign_id"] for r in cur.fetchall()}
 
             for cid in affected:
 
-                cur.execute("""
+                cur.execute(
+                    """
                     UPDATE marketing_campaigns
 
                     SET status='paused'
@@ -774,7 +752,9 @@ def process_campaign_once():
                     WHERE id=%s
                     AND status='running'
 
-                """, (cid,))
+                """,
+                    (cid,),
+                )
 
             # Expired schedules return to draft.
 
@@ -792,7 +772,8 @@ def process_campaign_once():
 
             # Start due campaigns for the active mode.
 
-            cur.execute("""
+            cur.execute(
+                """
                 UPDATE marketing_campaigns
 
                 SET status='running',
@@ -802,7 +783,9 @@ def process_campaign_once():
                 AND scheduled_at <= NOW()
                 AND send_mode=%s
 
-            """, (mode,))
+            """,
+                (mode,),
+            )
 
             # Minimum 5 seconds between attempts.
 
@@ -835,7 +818,8 @@ def process_campaign_once():
                 if cur.fetchone()["n"] >= DAILY_MAX:
                     return
 
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT id
                 FROM marketing_campaigns
 
@@ -846,7 +830,9 @@ def process_campaign_once():
 
                 LIMIT 1
 
-            """, (mode,))
+            """,
+                (mode,),
+            )
 
             picked = cur.fetchone()
 
@@ -860,7 +846,8 @@ def process_campaign_once():
                 cid,
             )
 
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT
                     r.contact_id,
                     c.phone
@@ -877,7 +864,9 @@ def process_campaign_once():
 
                 LIMIT 1
 
-            """, (cid,))
+            """,
+                (cid,),
+            )
 
             recipient = cur.fetchone()
 
@@ -895,7 +884,8 @@ def process_campaign_once():
 
             with db_connect() as conn, conn.cursor() as cur:
 
-                cur.execute("""
+                cur.execute(
+                    """
                     UPDATE marketing_campaigns
 
                     SET status='paused'
@@ -903,7 +893,9 @@ def process_campaign_once():
                     WHERE id=%s
                     AND status='running'
 
-                """, (cid,))
+                """,
+                    (cid,),
+                )
 
             return
 
@@ -920,7 +912,8 @@ def process_campaign_once():
             # Coordinate with concurrent contact
             # consent updates during submission.
 
-            consent_cur.execute("""
+            consent_cur.execute(
+                """
                 SELECT id
                 FROM contacts
 
@@ -928,7 +921,9 @@ def process_campaign_once():
 
                 FOR NO KEY UPDATE
 
-            """, (rid,))
+            """,
+                (rid,),
+            )
 
             with db_connect() as conn, conn.cursor() as cur:
 
@@ -947,7 +942,8 @@ def process_campaign_once():
 
                 # Recheck recipient consent before sending.
 
-                cur.execute("""
+                cur.execute(
+                    """
                     SELECT
                         c.phone,
                         c.consent_status,
@@ -965,7 +961,9 @@ def process_campaign_once():
 
                     WHERE c.id=%s
 
-                """, (rid,))
+                """,
+                    (rid,),
+                )
 
                 contact = cur.fetchone()
 
@@ -975,7 +973,8 @@ def process_campaign_once():
                     or not eligible_contact(contact, mode)
                 ):
 
-                    cur.execute("""
+                    cur.execute(
+                        """
                         UPDATE campaign_recipients
 
                         SET send_status='skipped',
@@ -985,7 +984,59 @@ def process_campaign_once():
                         AND contact_id=%s
                         AND send_status='pending'
 
-                    """, (cid, rid))
+                    """,
+                        (cid, rid),
+                    )
+
+                    finish(cur, cid)
+
+                    return
+
+                auto_check = check_automation_recipient(
+                    cur,
+                    cid,
+                    rid,
+                )
+
+                if auto_check == "pause":
+
+                    cur.execute(
+                        """
+                        UPDATE marketing_campaigns
+
+                        SET status = 'paused'
+
+                        WHERE id = %s
+
+                    """,
+                        (cid,),
+                    )
+
+                    return
+
+                if auto_check == "skip":
+
+                    cur.execute(
+                        """
+                        UPDATE campaign_recipients
+
+                        SET
+                            send_status = 'skipped',
+
+                            error = 'Follow-up eligibility changed'
+
+                        WHERE campaign_id = %s
+
+                          AND contact_id = %s
+
+                          AND send_status = 'pending'
+
+                    """,
+                        (
+                            cid,
+                            rid,
+                        ),
+                    )
 
                     finish(cur, cid)
 
@@ -996,7 +1047,8 @@ def process_campaign_once():
 
                 if mode == "production":
 
-                    cur.execute("""
+                    cur.execute(
+                        """
                         SELECT 1
                         FROM campaign_recipients
 
@@ -1006,11 +1058,14 @@ def process_campaign_once():
 
                         LIMIT 1
 
-                    """, (rid,))
+                    """,
+                        (rid,),
+                    )
 
                     if cur.fetchone():
 
-                        cur.execute("""
+                        cur.execute(
+                            """
                             UPDATE campaign_recipients
 
                             SET send_status='skipped',
@@ -1020,7 +1075,9 @@ def process_campaign_once():
                             AND contact_id=%s
                             AND send_status='pending'
 
-                        """, (cid, rid))
+                        """,
+                            (cid, rid),
+                        )
 
                         finish(cur, cid)
 
@@ -1028,7 +1085,8 @@ def process_campaign_once():
 
                 # Claim recipient before sending.
 
-                cur.execute("""
+                cur.execute(
+                    """
                     UPDATE campaign_recipients
 
                     SET send_status='sending',
@@ -1040,7 +1098,9 @@ def process_campaign_once():
 
                     RETURNING contact_id
 
-                """, (cid, rid))
+                """,
+                    (cid, rid),
+                )
 
                 if not cur.fetchone():
                     return
@@ -1053,12 +1113,14 @@ def process_campaign_once():
 
             try:
 
-                result = send_whatsapp_payload({
-                    "messaging_product": "whatsapp",
-                    "to": phone,
-                    "type": "template",
-                    "template": message,
-                })
+                result = send_whatsapp_payload(
+                    {
+                        "messaging_product": "whatsapp",
+                        "to": phone,
+                        "type": "template",
+                        "template": message,
+                    }
+                )
 
                 wamid = result["messages"][0]["id"]
 
@@ -1068,22 +1130,15 @@ def process_campaign_once():
 
             except requests.HTTPError as exc:
 
-                if (
-                    exc.response is not None
-                    and 400 <= exc.response.status_code < 500
-                ):
+                if exc.response is not None and 400 <= exc.response.status_code < 500:
 
                     status = "rejected"
 
-                    error = (
-                        f"Meta HTTP {exc.response.status_code}"
-                    )
+                    error = f"Meta HTTP {exc.response.status_code}"
 
             except Exception:
 
-                logger.exception(
-                    "Campaign request outcome uncertain"
-                )
+                logger.exception("Campaign request outcome uncertain")
 
             with db_connect() as conn, conn.cursor() as cur:
 
@@ -1093,7 +1148,8 @@ def process_campaign_once():
                     True,
                 )
 
-                cur.execute("""
+                cur.execute(
+                    """
                     UPDATE campaign_recipients
 
                     SET send_status=%s,
@@ -1104,17 +1160,20 @@ def process_campaign_once():
                     AND contact_id=%s
                     AND send_status='sending'
 
-                """, (
-                    status,
-                    wamid,
-                    error,
-                    cid,
-                    rid,
-                ))
+                """,
+                    (
+                        status,
+                        wamid,
+                        error,
+                        cid,
+                        rid,
+                    ),
+                )
 
                 if status != "accepted":
 
-                    cur.execute("""
+                    cur.execute(
+                        """
                         UPDATE marketing_campaigns
 
                         SET status='paused'
@@ -1122,7 +1181,9 @@ def process_campaign_once():
                         WHERE id=%s
                         AND status='running'
 
-                    """, (cid,))
+                    """,
+                        (cid,),
+                    )
 
                 finish(cur, cid)
 
@@ -1133,9 +1194,7 @@ async def campaign_worker_loop():
 
         try:
 
-            await asyncio.to_thread(
-                process_campaign_once
-            )
+            await asyncio.to_thread(process_campaign_once)
 
         except asyncio.CancelledError:
 
@@ -1143,8 +1202,6 @@ async def campaign_worker_loop():
 
         except Exception:
 
-            logger.exception(
-                "Campaign queue error"
-            )
+            logger.exception("Campaign queue error")
 
         await asyncio.sleep(2)
