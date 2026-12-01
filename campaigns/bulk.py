@@ -504,6 +504,7 @@ def pause(campaign_id: int):
     return {"status": "paused"}
 
 
+
 @router.post("/{campaign_id}/resume")
 def resume(
     campaign_id: int,
@@ -511,6 +512,7 @@ def resume(
 ):
 
     if not payload.confirmed:
+
         raise HTTPException(
             403,
             "Confirmation missing.",
@@ -525,33 +527,67 @@ def resume(
         )
 
         if not mode_enabled(row["send_mode"]):
+
             raise HTTPException(
                 403,
                 "Campaign sending mode is disabled.",
+            )
+
+        # Prevent direct campaign resumption
+        # from bypassing workflow controls.
+
+        cur.execute(
+            """
+            SELECT
+                paused_at,
+                state
+
+            FROM marketing_automations
+
+            WHERE child_id = %s
+            """,
+            (campaign_id,),
+        )
+
+        rule = cur.fetchone()
+
+        if rule and (
+            rule["paused_at"]
+            or rule["state"] != "queued"
+        ):
+
+            raise HTTPException(
+                409,
+                "Manage this workflow from "
+                "Marketing Automation.",
             )
 
         cur.execute(
             """
             UPDATE marketing_campaigns
 
-            SET status='running'
+            SET status = 'running'
 
-            WHERE id=%s
-            AND status='paused'
+            WHERE id = %s
+
+            AND status = 'paused'
 
             RETURNING id
-
-        """,
+            """,
             (campaign_id,),
         )
 
         if not cur.fetchone():
+
             raise HTTPException(
                 409,
                 "Only paused campaigns can resume.",
             )
 
-    return {"status": "running"}
+    return {
+        "status": "running",
+    }
+
 
 
 @router.post("/{campaign_id}/cancel")

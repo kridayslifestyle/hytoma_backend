@@ -20,6 +20,13 @@ from automation_media import (
     attach_step_media,
 )
 
+from campaigns.content import requirements
+
+from automation_controls import (
+    initialize_workflow_controls,
+    workflow_action,
+)
+
 router = APIRouter(
     prefix="/admin/automations",
     tags=["Marketing Automation"],
@@ -30,6 +37,9 @@ router.post(
     "/media",
     status_code=201,
 )(upload_automation_media)
+
+
+router.post("/{rule_id}/control")(workflow_action)
 
 
 # =========================================================
@@ -95,6 +105,8 @@ def initialize_automations():
         """)
 
         initialize_automation_media(cur)
+
+        initialize_workflow_controls(cur)
 
 
 # =========================================================
@@ -229,7 +241,6 @@ def list_automations():
 
         cur.execute("""
             SELECT
-
                 a.id,
                 a.name,
                 a.source_id,
@@ -240,13 +251,40 @@ def list_automations():
                 a.child_id,
                 a.step_no,
                 a.total_steps,
+                a.paused_at,
 
                 c.name AS source_name,
 
                 b.status AS child_status,
 
                 a.template_snapshot->>'name'
-                    AS template_name
+                    AS template_name,
+
+                jsonb_array_length(a.remaining_steps)
+                    AS remaining_count,
+
+                COALESCE(
+                    a.root_source_id,
+                    a.source_id
+                ) AS workflow_id,
+
+                NOT EXISTS (
+
+                    SELECT 1
+
+                    FROM marketing_automations n
+
+                    WHERE COALESCE(
+                        n.root_source_id,
+                        n.source_id
+                    ) = COALESCE(
+                        a.root_source_id,
+                        a.source_id
+                    )
+
+                    AND n.step_no > a.step_no
+
+                ) AS latest_step
 
             FROM marketing_automations a
 
@@ -271,17 +309,18 @@ def list_automations():
 
             WHERE status = 'completed'
 
-                AND finished_at IS NOT NULL
+            AND finished_at IS NOT NULL
 
-                AND NOT EXISTS (
+            AND NOT EXISTS (
 
-                    SELECT 1
+                SELECT 1
 
-                    FROM marketing_automations a
+                FROM marketing_automations a
 
-                    WHERE a.source_id = c.id
-                       OR a.child_id = c.id
-                )
+                WHERE a.source_id = c.id
+
+                OR a.child_id = c.id
+            )
 
             ORDER BY id DESC
 
@@ -583,33 +622,15 @@ def create_automation(p: AutomationCreate):
 @router.post("/{rule_id}/cancel")
 def cancel_automation(rule_id: int):
 
-    with db_connect() as conn, conn.cursor() as cur:
+    from automation_controls import WorkflowAction
 
-        cur.execute(
-            """
-            UPDATE marketing_automations
-
-            SET state = 'cancelled'
-
-            WHERE id = %s
-
-              AND state = 'waiting'
-
-            RETURNING id
-
-        """,
-            (rule_id,),
-        )
-
-        if not cur.fetchone():
-
-            raise HTTPException(
-                409,
-                "Only waiting steps can be cancelled. "
-                "Manage running sends in Campaign Manager.",
-            )
-
-    return {"state": "cancelled"}
+    return workflow_action(
+        rule_id,
+        WorkflowAction(
+            action="cancel",
+            confirmed=True,
+        ),
+    )
 
 
 # =========================================================
@@ -740,7 +761,11 @@ def advance_sequence(cur, mode):
             ON c.id = a.child_id
 
         WHERE a.state = 'queued'
+
+        AND a.paused_at IS NULL
+
         AND a.mode = %s
+
         AND c.status = 'completed'
         AND c.finished_at IS NOT NULL
 
@@ -797,7 +822,11 @@ def advance_sequence(cur, mode):
             Jsonb(step["template"]),
             step["condition"],
             mode,
-            a["finished_at"] + timedelta(minutes=step["delay"]),
+            max(
+                a["finished_at"],
+                a["resumed_at"] or a["finished_at"],
+            )
+            + timedelta(minutes=step["delay"]),
             a["root_source_id"] or a["source_id"],
             a["step_no"] + 1,
             a["total_steps"],
@@ -1070,7 +1099,10 @@ def check_automation_recipient(
     if not a:
         return "ok"
 
-    if not automation_enabled():
+    if (not automation_enabled()
+    or a["paused_at"]
+    or a["state"] != "queued"
+    ):
         return "pause"
 
     # Recheck replies and eligibility just before sending.
