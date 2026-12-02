@@ -341,6 +341,17 @@ def enqueue_event(
                 ad_id,
                 display_content or message_text,
             ):
+
+                from response_automation import enqueue_response
+
+                enqueue_response(
+                    cur,
+                    message_id,
+                    phone,
+                    message_text,
+                    display_content,
+                )
+
                 return True
 
             # Preserve message for admin inbox

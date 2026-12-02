@@ -82,6 +82,14 @@ import marketing_inbox.media
 from marketing_inbox.actions import initialize_marketing_actions
 from overview_api import router as overview_router
 
+from response_automation import (
+    router as response_router,
+    initialize_response_automation,
+    process_response_once,
+)
+
+
+
 load_dotenv()
 
 logging.basicConfig(
@@ -128,7 +136,13 @@ async def worker_loop():
 
             outbound_processed = await asyncio.to_thread(process_next_bot_outbound)
 
-            if not inbound_processed and not outbound_processed:
+            response_processed = await asyncio.to_thread(process_response_once)
+
+            if (
+                not inbound_processed
+                and not outbound_processed
+                and not response_processed
+            ):
                 await asyncio.sleep(2)
 
         except asyncio.CancelledError:
@@ -160,6 +174,8 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(initialize_marketing_actions)
 
     await asyncio.to_thread(initialize_automations)
+
+    await asyncio.to_thread(initialize_response_automation)
 
     worker = asyncio.create_task(worker_loop())
 
@@ -235,6 +251,7 @@ app.include_router(marketing_inbox_router)
 app.include_router(contacts_manage_router)
 app.include_router(overview_router)
 app.include_router(automation_router)
+app.include_router(response_router)
 
 
 @app.get("/")

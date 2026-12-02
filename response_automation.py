@@ -1,0 +1,489 @@
+
+import os
+from uuid import NAMESPACE_URL, uuid5
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from auth import require_admin
+from db import db_connect
+from contacts.consent import OPT_OUT_COMMANDS
+from campaigns.bulk import allowed_numbers
+
+from marketing_inbox.actions import (
+    send,
+    target,
+    create_lead,
+    LeadRequest,
+)
+
+
+router = APIRouter(
+    prefix="/admin/response-automations",
+    tags=["Response Automation"],
+    dependencies=[Depends(require_admin)],
+)
+
+
+def enabled():
+    return (
+        os.getenv("RESPONSE_AUTOMATION_ENABLED", "").lower()
+        == "true"
+    )
+
+
+def normalize(value):
+    return " ".join(
+        (value or "").casefold().split()
+    ).rstrip(".!")
+
+
+def initialize_response_automation():
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS response_rules (
+                id BIGSERIAL PRIMARY KEY,
+
+                campaign_id BIGINT NOT NULL
+                    REFERENCES marketing_campaigns(id),
+
+                keyword TEXT NOT NULL,
+                reply TEXT NOT NULL,
+
+                handoff BOOLEAN NOT NULL DEFAULT FALSE,
+
+                salesperson_id BIGINT,
+
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+
+                UNIQUE(campaign_id, keyword)
+            );
+
+            CREATE TABLE IF NOT EXISTS response_jobs (
+                message_id TEXT PRIMARY KEY
+                    REFERENCES marketing_replies(message_id),
+
+                rule_id BIGINT NOT NULL
+                    REFERENCES response_rules(id),
+
+                contact_id BIGINT NOT NULL
+                    REFERENCES contacts(id),
+
+                state TEXT NOT NULL DEFAULT 'pending',
+
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+                UNIQUE(rule_id, contact_id)
+            );
+        """, prepare=False)
+
+
+class Rule(BaseModel):
+
+    campaign_id: int = Field(gt=0)
+
+    keyword: str = Field(
+        min_length=1,
+        max_length=80,
+    )
+
+    reply: str = Field(
+        min_length=1,
+        max_length=1000,
+    )
+
+    handoff: bool = False
+
+    salesperson_id: int | None = Field(
+        default=None,
+        gt=0,
+    )
+
+
+@router.get("")
+def list_rules():
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute("""
+            SELECT
+                r.*,
+                c.name AS campaign_name,
+
+                (
+                    SELECT COUNT(*)
+                    FROM response_jobs j
+                    WHERE j.rule_id = r.id
+                    AND j.state = 'accepted'
+                ) AS accepted
+
+            FROM response_rules r
+
+            JOIN marketing_campaigns c
+                ON c.id = r.campaign_id
+
+            ORDER BY r.id DESC
+        """)
+
+        rules = cur.fetchall()
+
+        cur.execute("""
+            SELECT id, name
+            FROM marketing_campaigns
+            WHERE status = 'completed'
+            ORDER BY id DESC
+            LIMIT 200
+        """)
+
+        return {
+            "enabled": enabled(),
+            "rules": rules,
+            "campaigns": cur.fetchall(),
+        }
+
+
+@router.post("", status_code=201)
+def add_rule(p: Rule):
+
+    key = normalize(p.keyword)
+
+    if (
+        not key
+        or key in OPT_OUT_COMMANDS
+        or not p.reply.strip()
+    ):
+        raise HTTPException(
+            422,
+            "Invalid keyword or reply.",
+        )
+
+    if p.salesperson_id and not p.handoff:
+        raise HTTPException(
+            422,
+            "Enable lead handoff first.",
+        )
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute("""
+            SELECT 1
+            FROM marketing_campaigns
+            WHERE id = %s
+            AND status = 'completed'
+        """, (p.campaign_id,))
+
+        if not cur.fetchone():
+            raise HTTPException(
+                422,
+                "Choose a completed campaign.",
+            )
+
+        if p.salesperson_id:
+
+            cur.execute("""
+                SELECT 1
+                FROM salespeople
+                WHERE id = %s
+                AND is_active
+            """, (p.salesperson_id,))
+
+            if not cur.fetchone():
+                raise HTTPException(
+                    422,
+                    "Choose an active salesperson.",
+                )
+
+        cur.execute("""
+            INSERT INTO response_rules (
+                campaign_id,
+                keyword,
+                reply,
+                handoff,
+                salesperson_id
+            )
+            VALUES (%s, %s, %s, %s, %s)
+
+            ON CONFLICT DO NOTHING
+
+            RETURNING id
+        """, (
+            p.campaign_id,
+            key,
+            p.reply.strip(),
+            p.handoff,
+            p.salesperson_id,
+        ))
+
+        result = cur.fetchone()
+
+        if not result:
+            raise HTTPException(
+                409,
+                "Keyword already exists for this campaign.",
+            )
+
+        return result
+
+
+class Toggle(BaseModel):
+    active: bool
+
+
+@router.patch("/{rule_id}")
+def toggle(rule_id: int, p: Toggle):
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute("""
+            UPDATE response_rules
+
+            SET active = %s
+
+            WHERE id = %s
+
+            RETURNING id
+        """, (p.active, rule_id))
+
+        if not cur.fetchone():
+            raise HTTPException(
+                404,
+                "Rule not found.",
+            )
+
+        if not p.active:
+
+            cur.execute("""
+                UPDATE response_jobs
+
+                SET state = 'skipped'
+
+                WHERE rule_id = %s
+                AND state = 'pending'
+            """, (rule_id,))
+
+    return {"active": p.active}
+
+
+def enqueue_response(
+    cur,
+    message_id,
+    phone,
+    message_text,
+    display_text,
+):
+
+    # Internal testing only.
+
+    if not enabled() or phone not in allowed_numbers():
+        return
+
+    keys = {
+        normalize(message_text),
+        normalize(display_text),
+    }
+
+    # Opt-out commands always take priority.
+
+    if keys.intersection(OPT_OUT_COMMANDS):
+        return
+
+    cur.execute("""
+        INSERT INTO response_jobs (
+            message_id,
+            rule_id,
+            contact_id
+        )
+
+        SELECT
+            m.message_id,
+            r.id,
+            m.contact_id
+
+        FROM marketing_replies m
+
+        JOIN response_rules r
+            ON r.campaign_id = m.campaign_id
+
+        JOIN contacts c
+            ON c.id = m.contact_id
+
+        WHERE m.message_id = %s
+        AND r.active
+        AND r.keyword = ANY(%s)
+        AND c.consent_status = 'opted_in'
+        AND c.archived_at IS NULL
+
+        ORDER BY r.id
+
+        LIMIT 1
+
+        ON CONFLICT DO NOTHING
+    """, (message_id, list(keys)))
+
+
+def process_response_once():
+
+    if not enabled():
+        return False
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute("""
+            SELECT
+                j.*,
+                r.active,
+                r.reply,
+                r.handoff,
+                r.salesperson_id,
+                c.phone,
+
+                LEAST(
+                    e.created_at,
+                    COALESCE(e.message_at, e.created_at)
+                ) > NOW() - INTERVAL '10 minutes'
+                    AS fresh
+
+            FROM response_jobs j
+
+            JOIN response_rules r
+                ON r.id = j.rule_id
+
+            JOIN contacts c
+                ON c.id = j.contact_id
+
+            JOIN inbound_events e
+                ON e.message_id = j.message_id
+
+            WHERE j.state = 'pending'
+
+            ORDER BY j.created_at
+
+            FOR UPDATE OF j SKIP LOCKED
+
+            LIMIT 1
+        """)
+
+        job = cur.fetchone()
+
+        if not job:
+            return False
+
+        cur.execute("""
+            UPDATE response_jobs
+
+            SET state = 'sending'
+
+            WHERE message_id = %s
+        """, (job["message_id"],))
+
+    state = "skipped"
+
+    try:
+
+        with db_connect() as conn, conn.cursor() as cur:
+
+            row = target(cur, job["contact_id"])
+
+            cur.execute("""
+                SELECT active
+                FROM response_rules
+                WHERE id = %s
+            """, (job["rule_id"],))
+
+            active = cur.fetchone()["active"]
+
+            cur.execute("""
+                SELECT bot_paused
+                FROM leads
+                WHERE phone = %s
+            """, (job["phone"],))
+
+            lead = cur.fetchone()
+
+        if (
+            enabled()
+            and active
+            and job["fresh"]
+            and job["phone"] in allowed_numbers()
+            and row["consent_status"] == "opted_in"
+            and not row["archived_at"]
+            and row["lead_status"] != "opted_out"
+            and not (lead and lead["bot_paused"])
+        ):
+
+            result = send(
+                job["contact_id"],
+                request_id=uuid5(
+                    NAMESPACE_URL,
+                    "hytoma-response:" + job["message_id"],
+                ),
+                kind="text",
+                body=job["reply"],
+                template_id="",
+                values="{}",
+                file=None,
+            )
+
+            state = result["status"]
+
+            if state == "accepted" and job["handoff"]:
+
+                create_lead(
+                    job["contact_id"],
+                    LeadRequest(salesperson_id=None),
+                )
+
+                with db_connect() as conn, conn.cursor() as cur:
+
+                    cur.execute("""
+                        UPDATE leads
+
+                        SET needs_admin_followup = TRUE,
+                            updated_at = NOW()
+
+                        WHERE phone = %s
+                        AND status <> 'opted_out'
+                    """, (job["phone"],))
+
+                    if job["salesperson_id"]:
+
+                        cur.execute("""
+                            UPDATE leads
+
+                            SET assigned_salesperson = s.name,
+                                sales_status = 'assigned',
+                                assigned_at = NOW(),
+                                updated_at = NOW()
+
+                            FROM salespeople s
+
+                            WHERE leads.phone = %s
+                            AND leads.status <> 'opted_out'
+                            AND leads.assigned_salesperson IS NULL
+                            AND s.id = %s
+                            AND s.is_active
+                        """, (
+                            job["phone"],
+                            job["salesperson_id"],
+                        ))
+
+    except Exception:
+
+        # Never automatically retry an uncertain send.
+
+        if state != "accepted":
+            state = "review"
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute("""
+            UPDATE response_jobs
+
+            SET state = %s
+
+            WHERE message_id = %s
+        """, (state, job["message_id"]))
+
+    return True
