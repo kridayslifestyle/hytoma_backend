@@ -158,10 +158,16 @@ def add_rule(p: Rule):
 
     key = normalize(p.keyword)
 
-    if not key or key in OPT_OUT_COMMANDS or not p.reply.strip():
+    if not key or key in OPT_OUT_COMMANDS:
         raise HTTPException(
             422,
-            "Invalid keyword or reply.",
+            "Invalid trigger keyword.",
+        )
+
+    if not p.reply.strip():
+        raise HTTPException(
+            422,
+            "Enter an automatic reply.",
         )
 
     if p.salesperson_id and not p.handoff:
@@ -170,17 +176,18 @@ def add_rule(p: Rule):
             "Enable lead handoff first.",
         )
 
+    contact_tag = p.contact_tag.strip() or None
+
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute(
-            """
-            SELECT 1
+        # 1. Validate source campaign
+
+        cur.execute("""
+            SELECT id
             FROM marketing_campaigns
             WHERE id = %s
             AND status = 'completed'
-        """,
-            (p.campaign_id,),
-        )
+        """, (p.campaign_id,))
 
         if not cur.fetchone():
             raise HTTPException(
@@ -188,17 +195,16 @@ def add_rule(p: Rule):
                 "Choose a completed campaign.",
             )
 
+        # 2. Check salesperson if selected
+
         if p.salesperson_id:
 
-            cur.execute(
-                """
-                SELECT 1
+            cur.execute("""
+                SELECT id
                 FROM salespeople
                 WHERE id = %s
                 AND is_active
-            """,
-                (p.salesperson_id,),
-            )
+            """, (p.salesperson_id,))
 
             if not cur.fetchone():
                 raise HTTPException(
@@ -206,40 +212,65 @@ def add_rule(p: Rule):
                     "Choose an active salesperson.",
                 )
 
-            cur.execute(
-                """
-                INSERT INTO response_rules (
-                    campaign_id,
-                    keyword,
-                    reply,
-                    handoff,
-                    salesperson_id,
-                    contact_tag
-                )
+        # 3. Check the exact campaign and keyword
 
-                VALUES (%s, %s, %s, %s, %s, %s)
+        cur.execute("""
+            SELECT id
+            FROM response_rules
+            WHERE campaign_id = %s
+            AND keyword = %s
+        """, (
+            p.campaign_id,
+            key,
+        ))
 
-                ON CONFLICT DO NOTHING
+        existing = cur.fetchone()
 
-                RETURNING id
-
-            """,
-                (
-                    p.campaign_id,
-                    key,
-                    p.reply.strip(),
-                    p.handoff,
-                    p.salesperson_id,
-                    p.contact_tag.strip() or None,
-                ),
+        if existing:
+            raise HTTPException(
+                409,
+                f"Keyword '{key.upper()}' already exists "
+                f"for campaign #{p.campaign_id}.",
             )
+
+        # 4. Create the new response rule
+
+        cur.execute("""
+            INSERT INTO response_rules (
+                campaign_id,
+                keyword,
+                reply,
+                handoff,
+                salesperson_id,
+                contact_tag
+            )
+
+            VALUES (
+                %s, %s, %s, %s, %s, %s
+            )
+
+            ON CONFLICT (campaign_id, keyword)
+            DO NOTHING
+
+            RETURNING id, campaign_id, keyword,
+                      contact_tag, active
+
+        """, (
+            p.campaign_id,
+            key,
+            p.reply.strip(),
+            p.handoff,
+            p.salesperson_id,
+            contact_tag,
+        ))
 
         result = cur.fetchone()
 
         if not result:
             raise HTTPException(
                 409,
-                "Keyword already exists for this campaign.",
+                "This campaign-keyword combination "
+                "was already registered.",
             )
 
         return result
