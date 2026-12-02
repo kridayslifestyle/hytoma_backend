@@ -39,7 +39,7 @@ def initialize_response_automation():
             """
 
             ALTER TABLE response_rules
-                DD COLUMN IF NOT EXISTS contact_tag TEXT;
+                ADD COLUMN IF NOT EXISTS contact_tag TEXT;
 
 
             CREATE TABLE IF NOT EXISTS response_rules (
