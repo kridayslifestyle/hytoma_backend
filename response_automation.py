@@ -1,4 +1,3 @@
-
 import os
 from uuid import NAMESPACE_URL, uuid5
 
@@ -17,7 +16,6 @@ from marketing_inbox.actions import (
     LeadRequest,
 )
 
-
 router = APIRouter(
     prefix="/admin/response-automations",
     tags=["Response Automation"],
@@ -26,25 +24,27 @@ router = APIRouter(
 
 
 def enabled():
-    return (
-        os.getenv("RESPONSE_AUTOMATION_ENABLED", "").lower()
-        == "true"
-    )
+    return os.getenv("RESPONSE_AUTOMATION_ENABLED", "").lower() == "true"
 
 
 def normalize(value):
-    return " ".join(
-        (value or "").casefold().split()
-    ).rstrip(".!")
+    return " ".join((value or "").casefold().split()).rstrip(".!")
 
 
 def initialize_response_automation():
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
+
+            ALTER TABLE response_rules
+                DD COLUMN IF NOT EXISTS contact_tag TEXT;
+
+
             CREATE TABLE IF NOT EXISTS response_rules (
                 id BIGSERIAL PRIMARY KEY,
+                
 
                 campaign_id BIGINT NOT NULL
                     REFERENCES marketing_campaigns(id),
@@ -77,7 +77,11 @@ def initialize_response_automation():
 
                 UNIQUE(rule_id, contact_id)
             );
-        """, prepare=False)
+
+            
+        """,
+            prepare=False,
+        )
 
 
 class Rule(BaseModel):
@@ -99,6 +103,11 @@ class Rule(BaseModel):
     salesperson_id: int | None = Field(
         default=None,
         gt=0,
+    )
+
+    contact_tag: str = Field(
+        default="",
+        max_length=80,
     )
 
 
@@ -149,11 +158,7 @@ def add_rule(p: Rule):
 
     key = normalize(p.keyword)
 
-    if (
-        not key
-        or key in OPT_OUT_COMMANDS
-        or not p.reply.strip()
-    ):
+    if not key or key in OPT_OUT_COMMANDS or not p.reply.strip():
         raise HTTPException(
             422,
             "Invalid keyword or reply.",
@@ -167,12 +172,15 @@ def add_rule(p: Rule):
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT 1
             FROM marketing_campaigns
             WHERE id = %s
             AND status = 'completed'
-        """, (p.campaign_id,))
+        """,
+            (p.campaign_id,),
+        )
 
         if not cur.fetchone():
             raise HTTPException(
@@ -182,12 +190,15 @@ def add_rule(p: Rule):
 
         if p.salesperson_id:
 
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT 1
                 FROM salespeople
                 WHERE id = %s
                 AND is_active
-            """, (p.salesperson_id,))
+            """,
+                (p.salesperson_id,),
+            )
 
             if not cur.fetchone():
                 raise HTTPException(
@@ -195,26 +206,33 @@ def add_rule(p: Rule):
                     "Choose an active salesperson.",
                 )
 
-        cur.execute("""
-            INSERT INTO response_rules (
-                campaign_id,
-                keyword,
-                reply,
-                handoff,
-                salesperson_id
+            cur.execute(
+                """
+                INSERT INTO response_rules (
+                    campaign_id,
+                    keyword,
+                    reply,
+                    handoff,
+                    salesperson_id,
+                    contact_tag
+                )
+
+                VALUES (%s, %s, %s, %s, %s, %s)
+
+                ON CONFLICT DO NOTHING
+
+                RETURNING id
+
+            """,
+                (
+                    p.campaign_id,
+                    key,
+                    p.reply.strip(),
+                    p.handoff,
+                    p.salesperson_id,
+                    p.contact_tag.strip() or None,
+                ),
             )
-            VALUES (%s, %s, %s, %s, %s)
-
-            ON CONFLICT DO NOTHING
-
-            RETURNING id
-        """, (
-            p.campaign_id,
-            key,
-            p.reply.strip(),
-            p.handoff,
-            p.salesperson_id,
-        ))
 
         result = cur.fetchone()
 
@@ -227,6 +245,157 @@ def add_rule(p: Rule):
         return result
 
 
+@router.put("/{rule_id}")
+def edit_rule(rule_id: int, p: Rule):
+
+    if not p.reply.strip():
+
+        raise HTTPException(
+            422,
+            "Enter an automatic reply.",
+        )
+
+    if p.salesperson_id and not p.handoff:
+
+        raise HTTPException(
+            422,
+            "Enable lead handoff first.",
+        )
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute("""
+            SELECT *
+            FROM response_rules
+            WHERE id = %s
+            FOR UPDATE
+        """, (rule_id,))
+
+        row = cur.fetchone()
+
+        if not row:
+
+            raise HTTPException(
+                404,
+                "Response rule not found.",
+            )
+
+        if row["active"]:
+
+            raise HTTPException(
+                409,
+                "Disable the rule before editing.",
+            )
+
+        if (
+            row["campaign_id"] != p.campaign_id
+            or row["keyword"] != normalize(p.keyword)
+        ):
+
+            raise HTTPException(
+                422,
+                "Campaign and keyword cannot be changed.",
+            )
+
+        cur.execute("""
+            SELECT 1
+
+            FROM response_jobs
+
+            WHERE rule_id = %s
+            AND state IN ('pending', 'sending')
+
+            LIMIT 1
+
+        """, (rule_id,))
+
+        if cur.fetchone():
+
+            raise HTTPException(
+                409,
+                "A response is still being processed.",
+            )
+
+        if p.salesperson_id:
+
+            cur.execute("""
+                SELECT 1
+
+                FROM salespeople
+
+                WHERE id = %s
+                AND is_active
+
+            """, (p.salesperson_id,))
+
+            if not cur.fetchone():
+
+                raise HTTPException(
+                    422,
+                    "Choose an active salesperson.",
+                )
+
+        cur.execute("""
+            UPDATE response_rules
+
+            SET
+                reply = %s,
+                handoff = %s,
+                salesperson_id = %s,
+                contact_tag = %s
+
+            WHERE id = %s
+
+        """, (
+            p.reply.strip(),
+            p.handoff,
+            p.salesperson_id,
+            p.contact_tag.strip() or None,
+            rule_id,
+        ))
+
+    return {
+        "id": rule_id,
+    }
+
+def apply_response_tag(contact_id, tag):
+
+    if not tag:
+        return
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute("""
+            UPDATE contacts
+
+            SET
+                tags = array_append(tags, %s),
+                updated_at = NOW()
+
+            WHERE id = %s
+
+            AND archived_at IS NULL
+
+            AND consent_status = 'opted_in'
+
+            AND cardinality(tags) < 20
+
+            AND NOT EXISTS (
+
+                SELECT 1
+
+                FROM unnest(tags) AS t
+
+                WHERE lower(t) = lower(%s)
+
+            )
+
+        """, (
+            tag,
+            contact_id,
+            tag,
+        ))
+
 class Toggle(BaseModel):
     active: bool
 
@@ -236,7 +405,8 @@ def toggle(rule_id: int, p: Toggle):
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE response_rules
 
             SET active = %s
@@ -244,7 +414,9 @@ def toggle(rule_id: int, p: Toggle):
             WHERE id = %s
 
             RETURNING id
-        """, (p.active, rule_id))
+        """,
+            (p.active, rule_id),
+        )
 
         if not cur.fetchone():
             raise HTTPException(
@@ -254,14 +426,17 @@ def toggle(rule_id: int, p: Toggle):
 
         if not p.active:
 
-            cur.execute("""
+            cur.execute(
+                """
                 UPDATE response_jobs
 
                 SET state = 'skipped'
 
                 WHERE rule_id = %s
                 AND state = 'pending'
-            """, (rule_id,))
+            """,
+                (rule_id,),
+            )
 
     return {"active": p.active}
 
@@ -289,7 +464,8 @@ def enqueue_response(
     if keys.intersection(OPT_OUT_COMMANDS):
         return
 
-    cur.execute("""
+    cur.execute(
+        """
         INSERT INTO response_jobs (
             message_id,
             rule_id,
@@ -320,7 +496,9 @@ def enqueue_response(
         LIMIT 1
 
         ON CONFLICT DO NOTHING
-    """, (message_id, list(keys)))
+    """,
+        (message_id, list(keys)),
+    )
 
 
 def process_response_once():
@@ -333,10 +511,10 @@ def process_response_once():
         cur.execute("""
             SELECT
                 j.*,
-                r.active,
                 r.reply,
                 r.handoff,
                 r.salesperson_id,
+                r.contact_tag,
                 c.phone,
 
                 LEAST(
@@ -370,13 +548,16 @@ def process_response_once():
         if not job:
             return False
 
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE response_jobs
 
             SET state = 'sending'
 
             WHERE message_id = %s
-        """, (job["message_id"],))
+        """,
+            (job["message_id"],),
+        )
 
     state = "skipped"
 
@@ -386,19 +567,25 @@ def process_response_once():
 
             row = target(cur, job["contact_id"])
 
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT active
                 FROM response_rules
                 WHERE id = %s
-            """, (job["rule_id"],))
+            """,
+                (job["rule_id"],),
+            )
 
             active = cur.fetchone()["active"]
 
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT bot_paused
                 FROM leads
                 WHERE phone = %s
-            """, (job["phone"],))
+            """,
+                (job["phone"],),
+            )
 
             lead = cur.fetchone()
 
@@ -428,6 +615,13 @@ def process_response_once():
 
             state = result["status"]
 
+            if state == "accepted":
+
+                apply_response_tag(
+                job["contact_id"],
+                job["contact_tag"],
+            )
+
             if state == "accepted" and job["handoff"]:
 
                 create_lead(
@@ -437,7 +631,8 @@ def process_response_once():
 
                 with db_connect() as conn, conn.cursor() as cur:
 
-                    cur.execute("""
+                    cur.execute(
+                        """
                         UPDATE leads
 
                         SET needs_admin_followup = TRUE,
@@ -445,11 +640,14 @@ def process_response_once():
 
                         WHERE phone = %s
                         AND status <> 'opted_out'
-                    """, (job["phone"],))
+                    """,
+                        (job["phone"],),
+                    )
 
                     if job["salesperson_id"]:
 
-                        cur.execute("""
+                        cur.execute(
+                            """
                             UPDATE leads
 
                             SET assigned_salesperson = s.name,
@@ -464,10 +662,12 @@ def process_response_once():
                             AND leads.assigned_salesperson IS NULL
                             AND s.id = %s
                             AND s.is_active
-                        """, (
-                            job["phone"],
-                            job["salesperson_id"],
-                        ))
+                        """,
+                            (
+                                job["phone"],
+                                job["salesperson_id"],
+                            ),
+                        )
 
     except Exception:
 
@@ -478,12 +678,15 @@ def process_response_once():
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE response_jobs
 
             SET state = %s
 
             WHERE message_id = %s
-        """, (state, job["message_id"]))
+        """,
+            (state, job["message_id"]),
+        )
 
     return True
