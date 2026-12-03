@@ -239,10 +239,28 @@ def list_rules():
                 "quick_replies": labels,
             })
 
+        # Retrieve previously uploaded attachments
+
+        cur.execute(
+            """
+            SELECT
+                id,
+                filename,
+                mime
+
+            FROM response_media_assets
+
+            ORDER BY id DESC
+            """
+        )
+
+        media_assets = cur.fetchall()
+
         return {
             "enabled": enabled(),
             "rules": rules,
             "campaigns": campaigns,
+            "media_assets": media_assets,
         }
 
 
