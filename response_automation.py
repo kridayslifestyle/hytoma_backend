@@ -1,7 +1,10 @@
 import os
+from io import BytesIO
+from hashlib import sha256
+from starlette.datastructures import Headers
 from uuid import NAMESPACE_URL, uuid5
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, File, UploadFile
 from pydantic import BaseModel, Field
 
 from auth import require_admin
@@ -14,6 +17,8 @@ from marketing_inbox.actions import (
     target,
     create_lead,
     LeadRequest,
+    read_file,
+    KINDS,
 )
 
 router = APIRouter(
@@ -40,6 +45,19 @@ def initialize_response_automation():
 
             ALTER TABLE response_rules
                 ADD COLUMN IF NOT EXISTS contact_tag TEXT;
+            
+            CREATE TABLE IF NOT EXISTS response_media_assets (
+                id BIGSERIAL PRIMARY KEY,
+                filename TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                content BYTEA NOT NULL,
+                digest TEXT NOT NULL,
+                UNIQUE(filename, mime, digest)
+            );
+
+            ALTER TABLE response_rules
+            ADD COLUMN IF NOT EXISTS media_asset_id
+            BIGINT REFERENCES response_media_assets(id);
 
 
             CREATE TABLE IF NOT EXISTS response_rules (
@@ -85,56 +103,80 @@ def initialize_response_automation():
 
 
 class Rule(BaseModel):
-
     campaign_id: int = Field(gt=0)
-
-    keyword: str = Field(
-        min_length=1,
-        max_length=80,
-    )
-
-    reply: str = Field(
-        min_length=1,
-        max_length=1000,
-    )
-
+    keyword: str = Field(min_length=1, max_length=80)
+    reply: str = Field(default="", max_length=1000)
     handoff: bool = False
+    salesperson_id: int | None = Field(default=None, gt=0)
+    contact_tag: str = Field(default="", max_length=80)
+    media_asset_id: int | None = Field(default=None, gt=0)
 
-    salesperson_id: int | None = Field(
-        default=None,
-        gt=0,
+
+@router.post("/media", status_code=201)
+def upload_response_media(file: UploadFile = File(...)):
+    name, mime, content = read_file(file)
+
+    digest = sha256(content).hexdigest()
+
+    with db_connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO response_media_assets
+                (filename, mime, content, digest)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (filename, mime, digest)
+            DO UPDATE SET digest = EXCLUDED.digest
+            RETURNING id, filename, mime
+            """,
+            (name, mime, content, digest),
+        )
+
+        return cur.fetchone()
+
+
+def validate_reply(cur, p):
+    if not p.media_asset_id:
+        if not p.reply.strip():
+            raise HTTPException(422, "Enter a text reply.")
+        return
+
+    cur.execute(
+        """
+        SELECT mime
+        FROM response_media_assets
+        WHERE id = %s
+        """,
+        (p.media_asset_id,),
     )
 
-    contact_tag: str = Field(
-        default="",
-        max_length=80,
-    )
+    asset = cur.fetchone()
+
+    if not asset or asset["mime"] not in KINDS:
+        raise HTTPException(422, "Choose a valid attachment.")
 
 
 @router.get("")
 def list_rules():
-
     with db_connect() as conn, conn.cursor() as cur:
-
         cur.execute("""
             SELECT
                 r.*,
                 c.name AS campaign_name,
-
+                a.filename AS media_filename,
+                a.mime AS media_mime,
                 (
                     SELECT COUNT(*)
                     FROM response_jobs j
                     WHERE j.rule_id = r.id
                     AND j.state = 'accepted'
                 ) AS accepted
-
             FROM response_rules r
-
             JOIN marketing_campaigns c
                 ON c.id = r.campaign_id
-
+            LEFT JOIN response_media_assets a
+                ON a.id = r.media_asset_id
             ORDER BY r.id DESC
-        """)
+            """)
 
         rules = cur.fetchall()
 
@@ -144,7 +186,7 @@ def list_rules():
             WHERE status = 'completed'
             ORDER BY id DESC
             LIMIT 200
-        """)
+            """)
 
         return {
             "enabled": enabled(),
@@ -155,56 +197,36 @@ def list_rules():
 
 @router.post("", status_code=201)
 def add_rule(p: Rule):
-
     key = normalize(p.keyword)
 
     if not key or key in OPT_OUT_COMMANDS:
-        raise HTTPException(
-            422,
-            "Invalid trigger keyword.",
-        )
-
-    if not p.reply.strip():
-        raise HTTPException(
-            422,
-            "Enter an automatic reply.",
-        )
+        raise HTTPException(422, "Invalid keyword.")
 
     if p.salesperson_id and not p.handoff:
-        raise HTTPException(
-            422,
-            "Enable lead handoff first.",
-        )
-
-    contact_tag = p.contact_tag.strip() or None
+        raise HTTPException(422, "Enable lead handoff first.")
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        # 1. Validate source campaign
-
-        cur.execute("""
-            SELECT id
+        cur.execute(
+            """
+            SELECT 1
             FROM marketing_campaigns
-            WHERE id = %s
-            AND status = 'completed'
-        """, (p.campaign_id,))
+            WHERE id = %s AND status = 'completed'
+            """,
+            (p.campaign_id,),
+        )
 
         if not cur.fetchone():
-            raise HTTPException(
-                422,
-                "Choose a completed campaign.",
-            )
-
-        # 2. Check salesperson if selected
+            raise HTTPException(422, "Choose a completed campaign.")
 
         if p.salesperson_id:
-
-            cur.execute("""
-                SELECT id
-                FROM salespeople
-                WHERE id = %s
-                AND is_active
-            """, (p.salesperson_id,))
+            cur.execute(
+                """
+                SELECT 1 FROM salespeople
+                WHERE id = %s AND is_active
+                """,
+                (p.salesperson_id,),
+            )
 
             if not cur.fetchone():
                 raise HTTPException(
@@ -212,65 +234,47 @@ def add_rule(p: Rule):
                     "Choose an active salesperson.",
                 )
 
-        # 3. Check the exact campaign and keyword
+        validate_reply(cur, p)
 
-        cur.execute("""
-            SELECT id
-            FROM response_rules
-            WHERE campaign_id = %s
-            AND keyword = %s
-        """, (
-            p.campaign_id,
-            key,
-        ))
-
-        existing = cur.fetchone()
-
-        if existing:
-            raise HTTPException(
-                409,
-                f"Keyword '{key.upper()}' already exists "
-                f"for campaign #{p.campaign_id}.",
-            )
-
-        # 4. Create the new response rule
-
-        cur.execute("""
+        cur.execute(
+            """
             INSERT INTO response_rules (
                 campaign_id,
                 keyword,
                 reply,
                 handoff,
                 salesperson_id,
-                contact_tag
+                contact_tag,
+                media_asset_id
             )
-
-            VALUES (
-                %s, %s, %s, %s, %s, %s
-            )
-
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (campaign_id, keyword)
             DO NOTHING
-
-            RETURNING id, campaign_id, keyword,
-                      contact_tag, active
-
-        """, (
-            p.campaign_id,
-            key,
-            p.reply.strip(),
-            p.handoff,
-            p.salesperson_id,
-            contact_tag,
-        ))
+            RETURNING
+                id,
+                campaign_id,
+                keyword,
+                contact_tag,
+                active,
+                media_asset_id
+            """,
+            (
+                p.campaign_id,
+                key,
+                p.reply.strip(),
+                p.handoff,
+                p.salesperson_id,
+                p.contact_tag.strip() or None,
+                p.media_asset_id,
+            ),
+        )
 
         result = cur.fetchone()
 
         if not result:
             raise HTTPException(
                 409,
-                "This campaign-keyword combination "
-                "was already registered.",
+                "Keyword already exists for this campaign.",
             )
 
         return result
@@ -279,115 +283,97 @@ def add_rule(p: Rule):
 @router.put("/{rule_id}")
 def edit_rule(rule_id: int, p: Rule):
 
-    if not p.reply.strip():
-
-        raise HTTPException(
-            422,
-            "Enter an automatic reply.",
-        )
-
     if p.salesperson_id and not p.handoff:
-
-        raise HTTPException(
-            422,
-            "Enable lead handoff first.",
-        )
+        raise HTTPException(422, "Enable lead handoff first.")
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT *
             FROM response_rules
             WHERE id = %s
             FOR UPDATE
-        """, (rule_id,))
+            """,
+            (rule_id,),
+        )
 
         row = cur.fetchone()
 
         if not row:
-
-            raise HTTPException(
-                404,
-                "Response rule not found.",
-            )
+            raise HTTPException(404, "Rule not found.")
 
         if row["active"]:
-
             raise HTTPException(
                 409,
                 "Disable the rule before editing.",
             )
 
-        if (
-            row["campaign_id"] != p.campaign_id
-            or row["keyword"] != normalize(p.keyword)
+        if row["campaign_id"] != p.campaign_id or row["keyword"] != normalize(
+            p.keyword
         ):
-
             raise HTTPException(
                 422,
                 "Campaign and keyword cannot be changed.",
             )
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT 1
-
             FROM response_jobs
-
             WHERE rule_id = %s
             AND state IN ('pending', 'sending')
-
             LIMIT 1
-
-        """, (rule_id,))
+            """,
+            (rule_id,),
+        )
 
         if cur.fetchone():
-
             raise HTTPException(
                 409,
                 "A response is still being processed.",
             )
 
         if p.salesperson_id:
-
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT 1
-
                 FROM salespeople
-
-                WHERE id = %s
-                AND is_active
-
-            """, (p.salesperson_id,))
+                WHERE id = %s AND is_active
+                """,
+                (p.salesperson_id,),
+            )
 
             if not cur.fetchone():
-
                 raise HTTPException(
                     422,
                     "Choose an active salesperson.",
                 )
 
-        cur.execute("""
-            UPDATE response_rules
+        validate_reply(cur, p)
 
-            SET
-                reply = %s,
+        cur.execute(
+            """
+            UPDATE response_rules
+            SET reply = %s,
                 handoff = %s,
                 salesperson_id = %s,
-                contact_tag = %s
-
+                contact_tag = %s,
+                media_asset_id = %s
             WHERE id = %s
+            """,
+            (
+                p.reply.strip(),
+                p.handoff,
+                p.salesperson_id,
+                p.contact_tag.strip() or None,
+                p.media_asset_id,
+                rule_id,
+            ),
+        )
 
-        """, (
-            p.reply.strip(),
-            p.handoff,
-            p.salesperson_id,
-            p.contact_tag.strip() or None,
-            rule_id,
-        ))
+    return {"id": rule_id}
 
-    return {
-        "id": rule_id,
-    }
 
 def apply_response_tag(contact_id, tag):
 
@@ -396,7 +382,8 @@ def apply_response_tag(contact_id, tag):
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE contacts
 
             SET
@@ -421,11 +408,14 @@ def apply_response_tag(contact_id, tag):
 
             )
 
-        """, (
-            tag,
-            contact_id,
-            tag,
-        ))
+        """,
+            (
+                tag,
+                contact_id,
+                tag,
+            ),
+        )
+
 
 class Toggle(BaseModel):
     active: bool
@@ -547,6 +537,7 @@ def process_response_once():
                 r.salesperson_id,
                 r.contact_tag,
                 c.phone,
+                r.media_asset_id,
 
                 LEAST(
                     e.created_at,
@@ -631,27 +622,58 @@ def process_response_once():
             and not (lead and lead["bot_paused"])
         ):
 
-            result = send(
-                job["contact_id"],
-                request_id=uuid5(
-                    NAMESPACE_URL,
-                    "hytoma-response:" + job["message_id"],
-                ),
-                kind="text",
-                body=job["reply"],
-                template_id="",
-                values="{}",
-                file=None,
-            )
+            kind = "text"
+            attachment = None
+
+            if job["media_asset_id"]:
+                with db_connect() as conn, conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT filename, mime, content
+                        FROM response_media_assets
+                        WHERE id = %s
+                        """,
+                        (job["media_asset_id"],),
+                    )
+
+                    asset = cur.fetchone()
+
+                if not asset or asset["mime"] not in KINDS:
+                    raise ValueError("Response attachment missing.")
+
+                kind = KINDS[asset["mime"]]
+
+                attachment = UploadFile(
+                    file=BytesIO(bytes(asset["content"])),
+                    filename=asset["filename"],
+                    headers=Headers({"content-type": asset["mime"]}),
+                )
+
+            try:
+                result = send(
+                    job["contact_id"],
+                    request_id=uuid5(
+                        NAMESPACE_URL,
+                        "hytoma-response:" + job["message_id"],
+                    ),
+                    kind=kind,
+                    body=job["reply"],
+                    template_id="",
+                    values="{}",
+                    file=attachment,
+                )
+            finally:
+                if attachment:
+                    attachment.file.close()
 
             state = result["status"]
 
             if state == "accepted":
 
                 apply_response_tag(
-                job["contact_id"],
-                job["contact_tag"],
-            )
+                    job["contact_id"],
+                    job["contact_tag"],
+                )
 
             if state == "accepted" and job["handoff"]:
 
