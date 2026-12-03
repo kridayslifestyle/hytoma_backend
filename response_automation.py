@@ -158,7 +158,9 @@ def validate_reply(cur, p):
 @router.get("")
 def list_rules():
     with db_connect() as conn, conn.cursor() as cur:
-        cur.execute("""
+
+        cur.execute(
+            """
             SELECT
                 r.*,
                 c.name AS campaign_name,
@@ -170,28 +172,77 @@ def list_rules():
                     WHERE j.rule_id = r.id
                     AND j.state = 'accepted'
                 ) AS accepted
+
             FROM response_rules r
+
             JOIN marketing_campaigns c
                 ON c.id = r.campaign_id
+
             LEFT JOIN response_media_assets a
                 ON a.id = r.media_asset_id
+
             ORDER BY r.id DESC
-            """)
+            """
+        )
 
         rules = cur.fetchall()
 
-        cur.execute("""
-            SELECT id, name
+        cur.execute(
+            """
+            SELECT
+                id,
+                name,
+                template_snapshot
+
             FROM marketing_campaigns
+
             WHERE status = 'completed'
+
             ORDER BY id DESC
             LIMIT 200
-            """)
+            """
+        )
+
+        campaigns = []
+
+        for campaign in cur.fetchall():
+
+            snapshot = campaign.get(
+                "template_snapshot"
+            ) or {}
+
+            labels = []
+
+            for component in snapshot.get(
+                "components", []
+            ):
+
+                if component.get("type") != "BUTTONS":
+                    continue
+
+                for button in component.get(
+                    "buttons", []
+                ):
+
+                    label = button.get("text")
+
+                    if (
+                        button.get("type") == "QUICK_REPLY"
+                        and isinstance(label, str)
+                        and label.strip()
+                    ):
+                        labels.append(label.strip())
+
+            campaigns.append({
+                "id": campaign["id"],
+                "name": campaign["name"],
+                "quick_replies": labels,
+            })
 
         return {
             "enabled": enabled(),
             "rules": rules,
-            "campaigns": cur.fetchall(),
+            "campaigns": campaigns,
         }
 
 
