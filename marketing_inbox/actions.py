@@ -3,8 +3,9 @@ import os
 import re
 import hashlib
 import logging
-
-from pathlib import PurePath
+import subprocess
+import tempfile
+from pathlib import PurePath,Path
 from uuid import UUID
 
 import requests
@@ -18,7 +19,10 @@ from pydantic import BaseModel, Field
 from db import db_connect, customer_send_guard
 
 from marketing.templates import get_marketing_templates
-from marketing.media_upload import validate_media_content
+from marketing.media_upload import (
+    validate_media_content,
+    validate_mp4_video,
+)
 
 from campaigns.content import requirements
 from campaigns.send_test import build_components
@@ -29,6 +33,9 @@ from marketing_inbox.api import router
 log = logging.getLogger(__name__)
 
 MAX_BYTES = 4 * 1024 * 1024
+PDF_MAX_BYTES = 20 * 1024 * 1024
+VIDEO_MAX_BYTES = 20 * 1024 * 1024
+VIDEO_SEND_BYTES = 16_000_000
 
 KINDS = {
     "image/jpeg": "image",
@@ -203,35 +210,146 @@ def reply_templates():
 
     return {"templates": templates()}
 
+def prepare_video(name, data):
+    if not name.lower().endswith(".mp4"):
+        raise ValueError("Choose an MP4 video.")
+
+    validate_mp4_video(data)
+
+    if len(data) <= VIDEO_SEND_BYTES:
+        return data
+
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / "source.mp4"
+        output = Path(folder) / "compressed.mp4"
+
+        source.write_bytes(data)
+
+        try:
+            probe = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    str(source),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+
+            duration = float(probe.stdout.strip())
+
+            if not 0 < duration <= 120:
+                raise ValueError("Unsupported video duration.")
+
+            bitrate = int(
+                14_000_000 * 8 / duration
+            ) - 96_000
+
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v", "error",
+                    "-y",
+                    "-i", str(source),
+                    "-map", "0:v:0",
+                    "-map", "0:a:0?",
+                    "-c:v", "libx264",
+                    "-preset", "veryfast",
+                    "-pix_fmt", "yuv420p",
+                    "-b:v", str(bitrate),
+                    "-maxrate", str(bitrate),
+                    "-bufsize", str(bitrate * 2),
+                    "-c:a", "aac",
+                    "-b:a", "96k",
+                    "-movflags", "+faststart",
+                    str(output),
+                ],
+                capture_output=True,
+                timeout=90,
+                check=True,
+            )
+
+            with output.open("rb") as stream:
+                compressed = stream.read(
+                    VIDEO_SEND_BYTES + 1
+                )
+
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(
+                "Video compression failed. Please upload a smaller MP4."
+            ) from exc
+
+        if not compressed or len(compressed) > VIDEO_SEND_BYTES:
+            raise ValueError(
+                "Compressed video exceeds 16 MB. Please upload a smaller MP4."
+            )
+
+        validate_media_content(
+            name,
+            "video/mp4",
+            compressed,
+        )
+
+        return compressed
+
+    
 
 def read_file(file):
-
     if not file:
         return None, None, None
 
     try:
-
         mime = file.content_type or ""
 
-        name = PurePath((file.filename or "").replace("\\", "/")).name
+        name = PurePath(
+            (file.filename or "").replace("\\", "/")
+        ).name
 
         if mime not in KINDS or not name:
-            raise HTTPException(422, "Choose JPG, PNG, MP4 or PDF.")
+            raise HTTPException(
+                422,
+                "Choose JPG, PNG, MP4 or PDF."
+            )
 
-        data = file.file.read(MAX_BYTES + 1)
+        limits = {
+            "application/pdf": PDF_MAX_BYTES,
+            "video/mp4": VIDEO_MAX_BYTES,
+        }
 
-        if not data or len(data) > MAX_BYTES:
-            raise HTTPException(413, "Attachment must be 4 MB or smaller.")
+        max_bytes = limits.get(mime, MAX_BYTES)
+
+        data = file.file.read(max_bytes + 1)
+
+        if not data or len(data) > max_bytes:
+            limit_mb = max_bytes // (1024 * 1024)
+
+            raise HTTPException(
+                413,
+                f"Attachment must be {limit_mb} MB or smaller."
+            )
 
         if mime == "application/pdf":
-
-            if not name.lower().endswith(".pdf") or not data.startswith(b"%PDF-"):
+            if (
+                not name.lower().endswith(".pdf")
+                or not data.startswith(b"%PDF-")
+            ):
                 raise HTTPException(422, "Invalid PDF.")
 
         else:
-
             try:
-                validate_media_content(name, mime, data)
+                if mime == "video/mp4":
+                    data = prepare_video(name, data)
+                else:
+                    validate_media_content(
+                        name,
+                        mime,
+                        data,
+                    )
 
             except (ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc))
@@ -239,7 +357,6 @@ def read_file(file):
         return name, mime, data
 
     finally:
-
         file.file.close()
 
 
