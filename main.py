@@ -76,6 +76,11 @@ from automation_api import (
 )
 
 
+from global_response_automation import (
+    router as global_response_router,
+    initialize_global_response_automation,
+)
+
 
 import marketing_inbox.media
 
@@ -87,8 +92,6 @@ from response_automation import (
     initialize_response_automation,
     process_response_once,
 )
-
-
 
 load_dotenv()
 
@@ -177,6 +180,8 @@ async def lifespan(app: FastAPI):
 
     await asyncio.to_thread(initialize_response_automation)
 
+    await asyncio.to_thread(initialize_global_response_automation)
+
     worker = asyncio.create_task(worker_loop())
 
     campaign_worker = asyncio.create_task(campaign_worker_loop())
@@ -252,6 +257,7 @@ app.include_router(contacts_manage_router)
 app.include_router(overview_router)
 app.include_router(automation_router)
 app.include_router(response_router)
+app.include_router(global_response_router)
 
 
 @app.get("/")

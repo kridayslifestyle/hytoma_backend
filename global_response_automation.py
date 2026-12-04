@@ -1,0 +1,586 @@
+import os
+import re
+import unicodedata
+
+from typing import Literal
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+)
+
+from pydantic import BaseModel, Field
+
+from psycopg.types.json import Jsonb
+
+from db import db_connect
+from auth import require_admin
+
+
+router = APIRouter(
+    prefix="/admin/global-response-automations",
+    tags=["Global Response Automation"],
+    dependencies=[Depends(require_admin)],
+)
+
+
+def global_response_enabled():
+    return (
+        os.getenv(
+            "GLOBAL_RESPONSE_AUTOMATION_ENABLED",
+            "false",
+        ).strip().lower()
+        == "true"
+    )
+
+def initialize_global_response_automation():
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS global_response_rules (
+
+                id BIGSERIAL PRIMARY KEY,
+
+                name TEXT NOT NULL,
+
+                product_category TEXT NOT NULL
+                    DEFAULT 'general',
+
+                response_type TEXT NOT NULL
+                    DEFAULT 'text',
+
+                match_type TEXT NOT NULL
+                    DEFAULT 'phrase',
+
+                keywords JSONB NOT NULL
+                    DEFAULT '[]'::jsonb,
+
+                reply TEXT NOT NULL DEFAULT '',
+
+                media_asset_id BIGINT
+                    REFERENCES response_media_assets(id)
+                    ON DELETE RESTRICT,
+
+                contact_tag TEXT,
+
+                handoff BOOLEAN NOT NULL
+                    DEFAULT FALSE,
+
+                salesperson_id BIGINT,
+
+                priority INTEGER NOT NULL
+                    DEFAULT 100,
+
+                active BOOLEAN NOT NULL
+                    DEFAULT FALSE,
+
+                created_at TIMESTAMPTZ NOT NULL
+                    DEFAULT NOW(),
+
+                updated_at TIMESTAMPTZ NOT NULL
+                    DEFAULT NOW(),
+
+                CHECK (
+                    response_type IN (
+                        'text',
+                        'document',
+                        'video',
+                        'image'
+                    )
+                ),
+
+                CHECK (
+                    match_type IN (
+                        'exact',
+                        'phrase',
+                        'smart'
+                    )
+                ),
+
+                CHECK (
+                    jsonb_typeof(keywords) = 'array'
+                )
+
+            );
+
+            CREATE INDEX IF NOT EXISTS
+                global_response_rules_active_idx
+
+            ON global_response_rules (
+                active,
+                priority
+            );
+
+            """,
+            prepare=False,
+        )
+
+
+class GlobalResponseCreate(BaseModel):
+
+    name: str = Field(
+        min_length=1,
+        max_length=120,
+    )
+
+    product_category: str = Field(
+        default="general",
+        max_length=80,
+    )
+
+    response_type: Literal[
+        "text",
+        "document",
+        "video",
+        "image",
+    ] = "text"
+
+    match_type: Literal[
+        "exact",
+        "phrase",
+        "smart",
+    ] = "phrase"
+
+    keywords: list[str] = Field(
+        min_length=1,
+        max_length=50,
+    )
+
+    reply: str = Field(
+        default="",
+        max_length=4096,
+    )
+
+    media_asset_id: int | None = None
+
+    contact_tag: str | None = Field(
+        default=None,
+        max_length=80,
+    )
+
+    handoff: bool = False
+
+    salesperson_id: int | None = None
+
+    priority: int = Field(
+        default=100,
+        ge=1,
+        le=1000,
+    )
+
+
+class GlobalResponseStatus(BaseModel):
+
+    active: bool
+
+
+def normalize_keyword(value):
+
+    value = unicodedata.normalize(
+        "NFKC",
+        value or "",
+    )
+
+    value = value.casefold()
+
+    value = re.sub(
+        r"[^\w\s]",
+        " ",
+        value,
+    )
+
+    value = re.sub(
+        r"\s+",
+        " ",
+        value,
+    )
+
+    return value.strip()
+
+
+def validate_global_rule(cur, p):
+
+    name = p.name.strip()
+
+    if not name:
+        raise HTTPException(
+            422,
+            "Enter a response name.",
+        )
+
+    keywords = []
+
+    for raw_keyword in p.keywords:
+
+        keyword = normalize_keyword(raw_keyword)
+
+        if not keyword:
+            continue
+
+        if len(keyword) > 150:
+            raise HTTPException(
+                422,
+                "Each keyword must be 150 characters or less.",
+            )
+
+        if keyword not in keywords:
+            keywords.append(keyword)
+
+    if not keywords:
+        raise HTTPException(
+            422,
+            "Enter at least one valid keyword.",
+        )
+
+    reserved = {
+        "stop",
+        "unsubscribe",
+        "opt out",
+        "cancel",
+        "start",
+    }
+
+    if any(k in reserved for k in keywords):
+        raise HTTPException(
+            422,
+            "Reserved control keywords cannot be used.",
+        )
+
+    if p.response_type == "text":
+
+        if not p.reply.strip():
+            raise HTTPException(
+                422,
+                "Enter an automatic reply.",
+            )
+
+        if p.media_asset_id is not None:
+            raise HTTPException(
+                422,
+                "Text responses cannot contain attachments.",
+            )
+
+    else:
+
+        if not p.media_asset_id:
+            raise HTTPException(
+                422,
+                "Select a media attachment.",
+            )
+
+        if len(p.reply.strip()) > 1024:
+            raise HTTPException(
+                422,
+                "Media captions must be 1024 characters or less.",
+            )
+
+        cur.execute(
+            """
+            SELECT id, mime
+
+            FROM response_media_assets
+
+            WHERE id = %s
+            """,
+            (p.media_asset_id,),
+        )
+
+        asset = cur.fetchone()
+
+        if not asset:
+            raise HTTPException(
+                404,
+                "Selected attachment was not found.",
+            )
+
+        allowed_mimes = {
+            "document": {"application/pdf"},
+            "video": {"video/mp4"},
+            "image": {
+                "image/jpeg",
+                "image/png",
+            },
+        }
+
+        if asset["mime"] not in allowed_mimes[
+            p.response_type
+        ]:
+            raise HTTPException(
+                422,
+                "Attachment does not match response type.",
+            )
+
+    if p.salesperson_id is not None:
+
+        if not p.handoff:
+            raise HTTPException(
+                422,
+                "Enable sales handoff before assigning a salesperson.",
+            )
+
+        cur.execute(
+            """
+            SELECT id
+
+            FROM salespeople
+
+            WHERE id = %s
+
+            AND is_active = TRUE
+            """,
+            (p.salesperson_id,),
+        )
+
+        if not cur.fetchone():
+            raise HTTPException(
+                422,
+                "Select an active salesperson.",
+            )
+
+    return keywords
+
+
+@router.get("")
+def list_global_responses():
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute(
+            """
+            SELECT
+                r.*,
+
+                a.filename AS media_filename,
+
+                a.mime AS media_mime,
+
+                s.name AS salesperson_name
+
+            FROM global_response_rules r
+
+            LEFT JOIN response_media_assets a
+                ON a.id = r.media_asset_id
+
+            LEFT JOIN salespeople s
+                ON s.id = r.salesperson_id
+
+            ORDER BY
+                r.priority ASC,
+                r.id DESC
+            """
+        )
+
+        rules = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT
+                id,
+                filename,
+                mime
+
+            FROM response_media_assets
+
+            ORDER BY id DESC
+            """
+        )
+
+        media_assets = cur.fetchall()
+
+        return {
+            "enabled": global_response_enabled(),
+            "rules": rules,
+            "media_assets": media_assets,
+        }
+
+@router.post("", status_code=201)
+def create_global_response(
+    p: GlobalResponseCreate,
+):
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        keywords = validate_global_rule(cur, p)
+
+        cur.execute(
+            """
+            INSERT INTO global_response_rules (
+
+                name,
+                product_category,
+                response_type,
+                match_type,
+                keywords,
+                reply,
+                media_asset_id,
+                contact_tag,
+                handoff,
+                salesperson_id,
+                priority,
+                active
+
+            )
+
+            VALUES (
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, FALSE
+            )
+
+            RETURNING id, name, active
+            """,
+            (
+                p.name.strip(),
+                p.product_category.strip().lower()
+                    or "general",
+                p.response_type,
+                p.match_type,
+                Jsonb(keywords),
+                p.reply.strip(),
+                p.media_asset_id,
+                (p.contact_tag or "").strip()
+                    or None,
+                p.handoff,
+                p.salesperson_id,
+                p.priority,
+            ),
+        )
+
+        return cur.fetchone()
+
+
+@router.patch("/{rule_id}/status")
+def update_global_response_status(
+    rule_id: int,
+    p: GlobalResponseStatus,
+):
+
+    if p.active and not global_response_enabled():
+
+        raise HTTPException(
+            403,
+            "Global response automation is disabled.",
+        )
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute(
+            """
+            UPDATE global_response_rules
+
+            SET
+                active = %s,
+                updated_at = NOW()
+
+            WHERE id = %s
+
+            RETURNING
+                id,
+                name,
+                active
+            """,
+            (
+                p.active,
+                rule_id,
+            ),
+        )
+
+        row = cur.fetchone()
+
+        if not row:
+
+            raise HTTPException(
+                404,
+                "Global response rule not found.",
+            )
+
+        return row
+
+
+@router.put("/{rule_id}")
+def edit_global_response(
+    rule_id: int,
+    p: GlobalResponseCreate,
+):
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute(
+            """
+            SELECT id, active
+
+            FROM global_response_rules
+
+            WHERE id = %s
+
+            FOR UPDATE
+            """,
+            (rule_id,),
+        )
+
+        existing = cur.fetchone()
+
+        if not existing:
+
+            raise HTTPException(
+                404,
+                "Global response rule not found.",
+            )
+
+        if existing["active"]:
+
+            raise HTTPException(
+                409,
+                "Disable the rule before editing.",
+            )
+
+        keywords = validate_global_rule(cur, p)
+
+        cur.execute(
+            """
+            UPDATE global_response_rules
+
+            SET
+                name = %s,
+                product_category = %s,
+                response_type = %s,
+                match_type = %s,
+                keywords = %s,
+                reply = %s,
+                media_asset_id = %s,
+                contact_tag = %s,
+                handoff = %s,
+                salesperson_id = %s,
+                priority = %s,
+                updated_at = NOW()
+
+            WHERE id = %s
+
+            RETURNING
+                id,
+                name,
+                active
+            """,
+            (
+                p.name.strip(),
+                p.product_category.strip().lower()
+                    or "general",
+                p.response_type,
+                p.match_type,
+                Jsonb(keywords),
+                p.reply.strip(),
+                p.media_asset_id,
+                (p.contact_tag or "").strip()
+                    or None,
+                p.handoff,
+                p.salesperson_id,
+                p.priority,
+                rule_id,
+            ),
+        )
+
+        return cur.fetchone()
+
