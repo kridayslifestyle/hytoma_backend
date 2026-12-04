@@ -17,6 +17,11 @@ from psycopg.types.json import Jsonb
 from db import db_connect
 from auth import require_admin
 
+from global_response_matcher import (
+    match_global_response,
+    normalize_text,
+)
+
 
 router = APIRouter(
     prefix="/admin/global-response-automations",
@@ -176,29 +181,16 @@ class GlobalResponseStatus(BaseModel):
 
     active: bool
 
+class GlobalResponseTest(BaseModel):
+
+    message: str = Field(
+        min_length=1,
+        max_length=4096,
+    )
+
 
 def normalize_keyword(value):
-
-    value = unicodedata.normalize(
-        "NFKC",
-        value or "",
-    )
-
-    value = value.casefold()
-
-    value = re.sub(
-        r"[^\w\s]",
-        " ",
-        value,
-    )
-
-    value = re.sub(
-        r"\s+",
-        " ",
-        value,
-    )
-
-    return value.strip()
+    return normalize_text(value)
 
 
 def validate_global_rule(cur, p):
@@ -395,6 +387,43 @@ def list_global_responses():
             "rules": rules,
             "media_assets": media_assets,
         }
+
+@router.post("/test")
+def test_global_response(
+    p: GlobalResponseTest,
+):
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute(
+            """
+            SELECT *
+            FROM global_response_rules
+
+            ORDER BY
+                priority ASC,
+                id ASC
+            """
+        )
+
+        rules = cur.fetchall()
+
+    result = match_global_response(
+        p.message,
+        rules,
+        include_inactive=True,
+    )
+
+    return {
+        "test_mode": True,
+        "message": p.message,
+        "normalized_message": normalize_text(
+            p.message
+        ),
+        **result,
+    }
+
+
 
 @router.post("", status_code=201)
 def create_global_response(
