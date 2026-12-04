@@ -505,6 +505,42 @@ def process_next_event():
                         should_acknowledge,
                     )
 
+                                # --------------------------------
+                # GLOBAL SMART RESPONSE AUTOMATION
+                # --------------------------------
+
+                from global_response_worker import (
+                    enqueue_global_response,
+                )
+
+                if enqueue_global_response(
+                    cur,
+                    event,
+                    lead,
+                ):
+
+                    cur.execute(
+                        """
+                        UPDATE inbound_events
+
+                        SET
+                            state = 'processed',
+                            processed_at = NOW(),
+                            error_summary = NULL
+
+                        WHERE message_id = %s
+                        """,
+                        (event_id,),
+                    )
+
+                    logger.info(
+                        "Global response queued: "
+                        "last4=%s",
+                        phone[-4:],
+                    )
+
+                    return True
+
                 # --------------------------------
                 # 4. NEW CUSTOMER / SCREENING
                 # --------------------------------

@@ -93,6 +93,13 @@ from response_automation import (
     process_response_once,
 )
 
+from global_response_worker import (
+    process_global_response_once,
+    recover_stale_global_jobs,
+)
+
+
+
 load_dotenv()
 
 logging.basicConfig(
@@ -115,45 +122,83 @@ EXPECTED_SENDER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
 
 
 async def worker_loop():
+
     loop = asyncio.get_running_loop()
     next_recovery_check = 0.0
 
     while True:
+
         try:
-            # Check abandoned sends on startup
-            # and every five minutes thereafter.
+
             now = loop.time()
 
             if now >= next_recovery_check:
-                recovered = await asyncio.to_thread(mark_stale_bot_outbounds_unknown)
+
+                recovered = await asyncio.to_thread(
+                    mark_stale_bot_outbounds_unknown
+                )
 
                 if recovered:
+
                     logger.warning(
-                        "%s abandoned bot jobs require review",
+                        "%s abandoned bot jobs "
+                        "require review",
                         recovered,
                     )
 
-                next_recovery_check = loop.time() + 300
+                global_recovered = await asyncio.to_thread(
+                    recover_stale_global_jobs
+                )
 
-            inbound_processed = await asyncio.to_thread(process_next_event)
+                if global_recovered:
 
-            outbound_processed = await asyncio.to_thread(process_next_bot_outbound)
+                    logger.warning(
+                        "%s abandoned global jobs "
+                        "require review",
+                        global_recovered,
+                    )
 
-            response_processed = await asyncio.to_thread(process_response_once)
+                next_recovery_check = (
+                    loop.time() + 300
+                )
+
+            inbound_processed = await asyncio.to_thread(
+                process_next_event
+            )
+
+            outbound_processed = await asyncio.to_thread(
+                process_next_bot_outbound
+            )
+
+            response_processed = await asyncio.to_thread(
+                process_response_once
+            )
+
+            global_processed = await asyncio.to_thread(
+                process_global_response_once
+            )
 
             if (
                 not inbound_processed
                 and not outbound_processed
                 and not response_processed
+                and not global_processed
             ):
+
                 await asyncio.sleep(2)
 
         except asyncio.CancelledError:
+
             raise
 
         except Exception:
+
             logger.exception("Worker error")
+
             await asyncio.sleep(5)
+
+
+
 
 
 # Application startup

@@ -119,6 +119,60 @@ def initialize_global_response_automation():
                 priority
             );
 
+            CREATE TABLE IF NOT EXISTS global_response_jobs (
+
+                id BIGSERIAL PRIMARY KEY,
+
+                inbound_message_id TEXT NOT NULL UNIQUE
+                    REFERENCES inbound_events(message_id),
+
+                phone TEXT NOT NULL,
+
+                rule_id BIGINT NOT NULL
+                    REFERENCES global_response_rules(id),
+
+                rule_updated_at TIMESTAMPTZ NOT NULL,
+
+                state TEXT NOT NULL DEFAULT 'pending',
+
+                whatsapp_message_id TEXT UNIQUE,
+
+                error_summary TEXT,
+
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+                CHECK (
+                    state IN (
+                        'pending',
+                        'sending',
+                        'accepted',
+                        'failed',
+                        'skipped',
+                        'unknown'
+                    )
+                )
+
+            );
+
+            CREATE INDEX IF NOT EXISTS
+                global_response_jobs_pending_idx
+
+            ON global_response_jobs (
+                state,
+                created_at
+            );
+
+            CREATE INDEX IF NOT EXISTS
+                global_response_jobs_phone_idx
+
+            ON global_response_jobs (
+                phone,
+                rule_id,
+                created_at
+            );
+
             """,
             prepare=False,
         )
