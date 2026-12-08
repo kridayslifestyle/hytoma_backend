@@ -13,7 +13,7 @@ from starlette.datastructures import (
 from db import db_connect
 
 from global_response_automation import (
-    global_response_enabled,
+    global_response_running,
 )
 
 from global_response_matcher import (
@@ -37,7 +37,7 @@ def enqueue_global_response(
     lead,
 ):
 
-    if not global_response_enabled():
+    if not global_response_running():
         return False
 
     phone = event["phone"]
@@ -169,7 +169,7 @@ def finish_global_job(
 
 def global_block_reason(cur, job):
 
-    if not global_response_enabled():
+    if not global_response_running():
         return "automation_disabled"
 
     
@@ -505,7 +505,7 @@ def apply_global_contact_tag(job, rule):
 
 def process_global_response_once():
 
-    if not global_response_enabled():
+    if not global_response_running():
         return False
 
     # 1. Reserve one pending job.

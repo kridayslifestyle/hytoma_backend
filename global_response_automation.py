@@ -14,7 +14,7 @@ from fastapi import (
     Query,
 )
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from psycopg.types.json import Jsonb
 
@@ -43,6 +43,46 @@ def global_response_enabled():
         .lower()
         == "true"
     )
+
+def global_response_control_status():
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute(
+            """
+            SELECT
+                paused,
+                updated_at
+
+            FROM global_response_controls
+
+            WHERE id = 1
+            """
+        )
+
+        row = cur.fetchone()
+
+    server_enabled = global_response_enabled()
+
+    paused = row["paused"] if row else True
+
+    return {
+        "server_enabled": server_enabled,
+
+        "paused": paused,
+
+        "running": server_enabled and not paused,
+
+        "updated_at": (
+            row["updated_at"] if row else None
+        ),
+    }
+
+
+def global_response_running():
+
+    return global_response_control_status()["running"]
+
 
 
 def initialize_global_response_automation():
@@ -226,7 +266,33 @@ def initialize_global_response_automation():
 
             """,
             prepare=False,
+
+            
         )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS global_response_controls (
+
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+
+                paused BOOLEAN NOT NULL DEFAULT FALSE,
+
+                updated_at TIMESTAMPTZ NOT NULL
+                    DEFAULT NOW()
+
+            );
+
+            INSERT INTO global_response_controls (id, paused)
+
+            VALUES (1, FALSE)
+
+            ON CONFLICT (id) DO NOTHING;
+            """,
+            prepare=False,
+        )
+
+        
 
 
 class GlobalResponseCreate(BaseModel):
@@ -283,10 +349,17 @@ class GlobalResponseCreate(BaseModel):
         le=1000,
     )
 
-
 class GlobalResponseStatus(BaseModel):
 
     active: bool
+
+
+
+class GlobalResponseControlUpdate(BaseModel):
+
+    paused: StrictBool
+
+    confirmed: StrictBool = False
 
 
 class GlobalResponseTest(BaseModel):
@@ -1076,6 +1149,61 @@ def update_global_response_status(
             )
 
         return row
+
+
+@router.get("/controls")
+def get_global_response_controls():
+
+    return global_response_control_status()
+
+
+@router.put("/controls")
+def update_global_response_controls(
+    p: GlobalResponseControlUpdate,
+):
+
+    if not p.confirmed:
+
+        raise HTTPException(
+            422,
+            "Confirmation is required.",
+        )
+
+    if (
+        not p.paused
+        and not global_response_enabled()
+    ):
+
+        raise HTTPException(
+            403,
+            "Global response automation is disabled on the server.",
+        )
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute(
+            """
+            UPDATE global_response_controls
+
+            SET
+                paused = %s,
+                updated_at = NOW()
+
+            WHERE id = 1
+
+            RETURNING id
+            """,
+            (p.paused,),
+        )
+
+        if not cur.fetchone():
+
+            raise HTTPException(
+                503,
+                "Automation controls are unavailable.",
+            )
+
+    return global_response_control_status()
 
 
 @router.put("/{rule_id}")
