@@ -166,6 +166,28 @@ def contains_phrase(text, phrase):
     return f" {phrase} " in f" {text} "
 
 
+def detect_product(message):
+
+    text = smart_normalize(message)
+
+    products = set()
+
+    for category, phrases in PRODUCT_TERMS.items():
+
+        for phrase in phrases:
+
+            if contains_phrase(
+                text,
+                smart_normalize(phrase),
+            ):
+
+                products.add(category)
+
+                break
+
+    return sorted(products)
+
+
 def detect_requested_types(message):
 
     text = smart_normalize(message)
