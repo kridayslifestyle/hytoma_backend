@@ -31,29 +31,6 @@ from marketing_inbox.actions import (
 logger = logging.getLogger("hytoma")
 
 
-def pilot_allowed(phone):
-
-    numbers = {
-        re.sub(r"\D", "", value)
-        for value in re.split(
-            r"[,;\s]+",
-            os.getenv(
-                "GLOBAL_RESPONSE_TEST_NUMBERS",
-                "",
-            ),
-        )
-        if value.strip()
-    }
-
-    normalized_phone = re.sub(
-        r"\D",
-        "",
-        phone,
-    )
-
-    return normalized_phone in numbers
-
-
 def enqueue_global_response(
     cur,
     event,
@@ -77,7 +54,7 @@ def enqueue_global_response(
 
         return False
 
-    if not pilot_allowed(phone):
+    if re.fullmatch(r"120255501[0-9]{2}", phone):
         return False
 
     if lead and (lead.get("bot_paused") or lead.get("status") == "opted_out"):
@@ -195,8 +172,7 @@ def global_block_reason(cur, job):
     if not global_response_enabled():
         return "automation_disabled"
 
-    if not pilot_allowed(job["phone"]):
-        return "not_in_test_allowlist"
+    
 
     if re.fullmatch(
         r"120255501[0-9]{2}",
