@@ -238,19 +238,39 @@ def needs_specific_assistance(message):
         "quotation",
         "quote",
         "how much",
+        "charges",
+        "installation",
+        "installation charges",
+        "technical specifications",
+        "technical specification",
+        "technical details",
+        "product details",
+        "product information",
+        "more information",
+        "warranty",
+        "guarantee",
         "repair",
         "not working",
         "complaint",
-        "warranty",
         "service",
         "refund",
         "problem",
+        "contact your team",
+        "speak with your team",
+        "talk to your team",
+        "price entha",
+        "cost entha",
+        "details kavali",
+        "price kavali",
     )
 
-    return any(contains_phrase(text, term) for term in terms)
+    return any(
+        contains_phrase(text, term)
+        for term in terms
+    )
 
 
-def match_global_response(
+def _match_configured_response(
     message,
     rules,
     include_inactive=False,
@@ -485,4 +505,158 @@ def match_global_response(
         "contact_tag": rule.get("contact_tag"),
         "handoff": rule.get("handoff", False),
         "salesperson_id": rule.get("salesperson_id"),
+    }
+
+def match_global_response(
+    message,
+    rules,
+    include_inactive=False,
+):
+
+    normalized = normalize_text(message)
+
+    if not normalized:
+
+        return {
+            "matched": False,
+            "reason": "empty_message",
+        }
+
+    if normalized in CONTROL_MESSAGES:
+
+        return {
+            "matched": False,
+            "reason": "control_message",
+        }
+
+    if any(
+        re.search(pattern, normalized)
+        for pattern in NEGATIVE_PATTERNS
+    ):
+
+        return {
+            "matched": False,
+            "reason": "negative_request",
+        }
+
+    # Preserve existing product response rules.
+
+    regular_rules = [
+        rule
+        for rule in rules
+        if rule.get("product_category") != "fallback"
+    ]
+
+    result = _match_configured_response(
+        message,
+        regular_rules,
+        include_inactive=include_inactive,
+    )
+
+    products = detect_product(message)
+
+    requested_types = detect_requested_types(message)
+
+    assistance_requested = needs_specific_assistance(
+        message
+    )
+
+    # A configured response has priority,
+    # except inappropriate default media for
+    # assistance enquiries without a media request.
+
+    if result.get("matched"):
+
+        if not (
+            assistance_requested
+            and not requested_types
+            and result.get("response_type") != "text"
+        ):
+
+            return result
+
+        result = {
+            "matched": False,
+            "reason": "assistance_requested",
+        }
+
+    fallback_rules = [
+        rule
+        for rule in rules
+        if (
+            rule.get("product_category") == "fallback"
+
+            and rule.get("response_type") == "text"
+
+            and (
+                include_inactive
+                or rule.get("active")
+            )
+
+            and (rule.get("reply") or "").strip()
+        )
+    ]
+
+    if not fallback_rules:
+
+        return result
+
+    # Only one eligible fallback should exist.
+    # Do not guess if several have been configured.
+
+    if len(fallback_rules) != 1:
+
+        return {
+            "matched": False,
+            "reason": "ambiguous_fallback",
+        }
+
+    rule = fallback_rules[0]
+
+    smart_text = smart_normalize(message)
+
+    matching_keywords = [
+        keyword
+        for keyword in rule.get("keywords", [])
+
+        if contains_phrase(
+            smart_text,
+            smart_normalize(keyword),
+        )
+    ]
+
+    # Do not send a fallback for every random message.
+
+    if not (
+        assistance_requested
+        or matching_keywords
+        or products
+        or requested_types
+    ):
+
+        return result
+
+    matched_keyword = (
+        matching_keywords[0]
+        if matching_keywords
+        else products[0].replace("_", " ")
+        if products
+        else "assistance_requested"
+        if assistance_requested
+        else "requested_media_unavailable"
+    )
+
+    return {
+        "matched": True,
+        "reason": "fallback_matched",
+        "rule_id": rule["id"],
+        "rule_name": rule["name"],
+        "matched_keyword": matched_keyword,
+        "product_category": "fallback",
+        "response_type": "text",
+        "media_asset_id": None,
+        "reply": rule["reply"],
+        "contact_tag": rule.get("contact_tag"),
+        "handoff": False,
+        "salesperson_id": None,
     }
