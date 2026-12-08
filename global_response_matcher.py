@@ -1,7 +1,6 @@
 import re
 import unicodedata
 
-
 WORD_ALIASES = {
     "catalog": "catalogue",
     "catalogs": "catalogue",
@@ -11,11 +10,9 @@ WORD_ALIASES = {
     "catlogue": "catalogue",
     "brochure": "catalogue",
     "brochures": "catalogue",
-
     "videos": "video",
     "vedio": "video",
     "vedios": "video",
-
     "photos": "photo",
     "images": "photo",
     "image": "photo",
@@ -23,12 +20,22 @@ WORD_ALIASES = {
     "picture": "photo",
     "pics": "photo",
     "pic": "photo",
-
     "locks": "lock",
     "switches": "switch",
     "curtains": "curtain",
     "sensors": "sensor",
     "products": "product",
+    "pergolas": "pergola",
+    "sunrooms": "sunroom",
+    "switchboards": "switchboard",
+    "doorbells": "doorbell",
+    "motors": "motor",
+    "gates": "gate",
+    "demos": "demo",
+    "photographs": "photo",
+    "photograph": "photo",
+    "pdfs": "pdf",
+    "documents": "document",
 }
 
 
@@ -56,6 +63,13 @@ NEGATIVE_PATTERNS = (
     r"\bvaddu\b",
     r"\bavaddhu\b",
     r"వద్దు",
+    r"\bno catalogue\b",
+    r"\bno catalog\b",
+    r"\bno brochure\b",
+    r"\bno video\b",
+    r"\bno photos?\b",
+    r"\bnever send\b",
+    r"\bstop\b",
 )
 
 
@@ -65,42 +79,53 @@ PRODUCT_TERMS = {
         "smart lock",
         "digital lock",
         "fingerprint lock",
+        "biometric lock",
+        "electronic lock",
     ),
-
     "switchboard": (
         "switch",
         "switchboard",
         "switch board",
         "touch panel",
+        "touch switch",
+        "smart switch",
     ),
-
     "curtain": (
         "curtain",
         "curtain automation",
         "curtain motor",
+        "motorized curtain",
+        "motorised curtain",
+        "automatic curtain",
     ),
-
     "gate": (
+        "gate",
         "gate automation",
         "gate motor",
         "automatic gate",
+        "sliding gate",
+        "swing gate",
     ),
-
     "pergola": (
         "pergola",
         "sunroom",
         "sun room",
     ),
-
     "sensor": (
         "sensor",
         "motion sensor",
+        "presence sensor",
+        "occupancy sensor",
+        "pir sensor",
+        "motion detector",
     ),
-
     "video_doorbell": (
         "doorbell",
         "door bell",
         "video door phone",
+        "video doorbell",
+        "vd p",
+        "vdp",
     ),
 }
 
@@ -118,11 +143,7 @@ def normalize_text(value):
     # This also preserves Telugu characters.
 
     value = "".join(
-        ch
-        if unicodedata.category(ch)[0]
-        in {"L", "N", "M"}
-        else " "
-        for ch in value
+        ch if unicodedata.category(ch)[0] in {"L", "N", "M"} else " " for ch in value
     )
 
     return " ".join(value.split())
@@ -132,10 +153,7 @@ def smart_normalize(value):
 
     text = normalize_text(value)
 
-    words = [
-        WORD_ALIASES.get(word, word)
-        for word in text.split()
-    ]
+    words = [WORD_ALIASES.get(word, word) for word in text.split()]
 
     return " ".join(words)
 
@@ -148,39 +166,23 @@ def contains_phrase(text, phrase):
     return f" {phrase} " in f" {text} "
 
 
-def detect_product(message):
-
-    text = smart_normalize(message)
-
-    products = set()
-
-    for category, phrases in PRODUCT_TERMS.items():
-
-        for phrase in phrases:
-
-            if contains_phrase(
-                text,
-                smart_normalize(phrase),
-            ):
-
-                products.add(category)
-
-                break
-
-    return sorted(products)
-
-
 def detect_requested_types(message):
 
     text = smart_normalize(message)
 
     types = set()
 
-    if contains_phrase(text, "catalogue"):
+    document_terms = (
+        "catalogue",
+        "pdf",
+        "document",
+    )
+
+    if any(contains_phrase(text, term) for term in document_terms):
         types.add("document")
 
-    # "Video doorbell" is a product name,
-    # not necessarily a video request.
+    # A video doorbell is a product,
+    # not automatically a video request.
 
     media_text = re.sub(
         r"\bvideo door(?:bell| bell| phone)\b",
@@ -188,16 +190,42 @@ def detect_requested_types(message):
         text,
     )
 
-    if (
-        contains_phrase(media_text, "video")
-        or contains_phrase(media_text, "watch demo")
-    ):
+    video_terms = (
+        "video",
+        "demo",
+        "demonstration",
+    )
+
+    if any(contains_phrase(media_text, term) for term in video_terms):
         types.add("video")
 
     if contains_phrase(text, "photo"):
         types.add("image")
 
     return types
+
+
+def needs_specific_assistance(message):
+
+    text = smart_normalize(message)
+
+    terms = (
+        "price",
+        "pricing",
+        "cost",
+        "quotation",
+        "quote",
+        "how much",
+        "repair",
+        "not working",
+        "complaint",
+        "warranty",
+        "service",
+        "refund",
+        "problem",
+    )
+
+    return any(contains_phrase(text, term) for term in terms)
 
 
 def match_global_response(
@@ -222,10 +250,7 @@ def match_global_response(
             "reason": "control_message",
         }
 
-    if any(
-        re.search(pattern, normalized)
-        for pattern in NEGATIVE_PATTERNS
-    ):
+    if any(re.search(pattern, normalized) for pattern in NEGATIVE_PATTERNS):
 
         return {
             "matched": False,
@@ -236,9 +261,7 @@ def match_global_response(
 
     products = detect_product(message)
 
-    requested_types = detect_requested_types(
-        message
-    )
+    requested_types = detect_requested_types(message)
 
     # Do not guess when customers request
     # several products or media types together.
@@ -258,14 +281,13 @@ def match_global_response(
             "reason": "multiple_response_types",
         }
 
+    assistance_requested = needs_specific_assistance(message)
+
     candidates = []
 
     for rule in rules:
 
-        if (
-            not include_inactive
-            and not rule.get("active")
-        ):
+        if not include_inactive and not rule.get("active"):
             continue
 
         category = rule.get(
@@ -284,10 +306,7 @@ def match_global_response(
         if not products and category != "general":
             continue
 
-        if (
-            requested_types
-            and response_type not in requested_types
-        ):
+        if requested_types and response_type not in requested_types:
             continue
 
         match_type = rule.get(
@@ -326,40 +345,85 @@ def match_global_response(
             if not matched:
                 continue
 
-            score = (
-                1000 if exact else 500
-            ) + len(phrase.split()) * 20
+            score = (1000 if exact else 500) + len(phrase.split()) * 20
 
-            if (
-                best_match is None
-                or score > best_match["score"]
-            ):
+            if best_match is None or score > best_match["score"]:
 
                 best_match = {
                     "keyword": keyword,
                     "score": score,
                 }
 
+                # Intelligent product and media matching.
+        # Exact and phrase rules remain unchanged.
+
+        if match_type == "smart":
+
+            if products and not requested_types:
+                if assistance_requested:
+                    continue
+
+                if not assistance_requested:
+
+                    # A product-only enquiry should use
+                    # its explicitly configured default.
+
+                    if not rule.get(
+                        "default_product_response",
+                        False,
+                    ):
+                        continue
+
+                    if best_match is None:
+
+                        best_match = {
+                            "keyword": products[0].replace("_", " "),
+                            "score": 400,
+                        }
+
+            elif requested_types:
+
+                # Product category and response type
+                # were already checked above.
+                #
+                # A complete trigger sentence is no
+                # longer required for Smart rules.
+
+                if best_match is None:
+
+                    best_match = {
+                        "keyword": (
+                            products[0].replace("_", " ")
+                            if products
+                            else {
+                                "document": "catalogue",
+                                "video": "video",
+                                "image": "photo",
+                            }.get(response_type, "")
+                        ),
+                        "score": 300,
+                    }
+
         if best_match:
 
-            candidates.append({
-                "rule": rule,
-                "keyword": best_match["keyword"],
-                "score": best_match["score"],
-                "priority": rule.get(
-                    "priority",
-                    100,
-                ),
-            })
+            candidates.append(
+                {
+                    "rule": rule,
+                    "keyword": best_match["keyword"],
+                    "score": best_match["score"],
+                    "priority": rule.get(
+                        "priority",
+                        100,
+                    ),
+                }
+            )
 
     if not candidates:
 
         return {
             "matched": False,
             "reason": (
-                "product_response_unavailable"
-                if products
-                else "no_matching_rule"
+                "product_response_unavailable" if products else "no_matching_rule"
             ),
             "products": products,
         }
@@ -377,10 +441,7 @@ def match_global_response(
 
         second = candidates[1]
 
-        if (
-            best["priority"] == second["priority"]
-            and best["score"] == second["score"]
-        ):
+        if best["priority"] == second["priority"] and best["score"] == second["score"]:
 
             return {
                 "matched": False,
@@ -395,19 +456,11 @@ def match_global_response(
         "rule_id": rule["id"],
         "rule_name": rule["name"],
         "matched_keyword": best["keyword"],
-        "product_category": rule[
-            "product_category"
-        ],
-        "response_type": rule[
-            "response_type"
-        ],
-        "media_asset_id": rule.get(
-            "media_asset_id"
-        ),
+        "product_category": rule["product_category"],
+        "response_type": rule["response_type"],
+        "media_asset_id": rule.get("media_asset_id"),
         "reply": rule.get("reply", ""),
         "contact_tag": rule.get("contact_tag"),
         "handoff": rule.get("handoff", False),
-        "salesperson_id": rule.get(
-            "salesperson_id"
-        ),
+        "salesperson_id": rule.get("salesperson_id"),
     }

@@ -22,7 +22,6 @@ from global_response_matcher import (
     normalize_text,
 )
 
-
 router = APIRouter(
     prefix="/admin/global-response-automations",
     tags=["Global Response Automation"],
@@ -35,9 +34,12 @@ def global_response_enabled():
         os.getenv(
             "GLOBAL_RESPONSE_AUTOMATION_ENABLED",
             "false",
-        ).strip().lower()
+        )
+        .strip()
+        .lower()
         == "true"
     )
+
 
 def initialize_global_response_automation():
 
@@ -110,6 +112,22 @@ def initialize_global_response_automation():
                 )
 
             );
+
+            ALTER TABLE global_response_rules
+
+            ADD COLUMN IF NOT EXISTS
+                default_product_response BOOLEAN
+                NOT NULL DEFAULT FALSE;
+
+
+            CREATE UNIQUE INDEX IF NOT EXISTS
+                global_response_one_default_per_product_idx
+
+            ON global_response_rules (
+                product_category
+            )
+
+            WHERE default_product_response = TRUE;
 
             CREATE INDEX IF NOT EXISTS
                 global_response_rules_active_idx
@@ -222,6 +240,8 @@ class GlobalResponseCreate(BaseModel):
 
     handoff: bool = False
 
+    default_product_response: bool = False
+
     salesperson_id: int | None = None
 
     priority: int = Field(
@@ -235,6 +255,7 @@ class GlobalResponseStatus(BaseModel):
 
     active: bool
 
+
 class GlobalResponseTest(BaseModel):
 
     message: str = Field(
@@ -247,7 +268,48 @@ def normalize_keyword(value):
     return normalize_text(value)
 
 
-def validate_global_rule(cur, p):
+def validate_global_rule(cur, p, rule_id=None):
+
+    category = p.product_category.strip().lower() or "general"
+
+    if p.default_product_response:
+
+        if category == "general":
+
+            raise HTTPException(
+                422,
+                "Select a product category for a default response.",
+            )
+
+        if p.match_type != "smart":
+
+            raise HTTPException(
+                422,
+                "Default product responses require Smart matching.",
+            )
+
+        cur.execute(
+            """
+            SELECT id
+            FROM global_response_rules
+
+            WHERE product_category = %s
+
+            AND default_product_response = TRUE
+
+            AND id <> %s
+
+            LIMIT 1
+            """,
+            (category, rule_id or 0),
+        )
+
+        if cur.fetchone():
+
+            raise HTTPException(
+                409,
+                "This product already has a default response.",
+            )
 
     name = p.name.strip()
 
@@ -351,9 +413,7 @@ def validate_global_rule(cur, p):
             },
         }
 
-        if asset["mime"] not in allowed_mimes[
-            p.response_type
-        ]:
+        if asset["mime"] not in allowed_mimes[p.response_type]:
             raise HTTPException(
                 422,
                 "Attachment does not match response type.",
@@ -394,8 +454,7 @@ def list_global_responses():
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute(
-            """
+        cur.execute("""
             SELECT
                 r.*,
 
@@ -416,13 +475,11 @@ def list_global_responses():
             ORDER BY
                 r.priority ASC,
                 r.id DESC
-            """
-        )
+            """)
 
         rules = cur.fetchall()
 
-        cur.execute(
-            """
+        cur.execute("""
             SELECT
                 id,
                 filename,
@@ -431,8 +488,7 @@ def list_global_responses():
             FROM response_media_assets
 
             ORDER BY id DESC
-            """
-        )
+            """)
 
         media_assets = cur.fetchall()
 
@@ -442,6 +498,7 @@ def list_global_responses():
             "media_assets": media_assets,
         }
 
+
 @router.post("/test")
 def test_global_response(
     p: GlobalResponseTest,
@@ -449,16 +506,14 @@ def test_global_response(
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        cur.execute(
-            """
+        cur.execute("""
             SELECT *
             FROM global_response_rules
 
             ORDER BY
                 priority ASC,
                 id ASC
-            """
-        )
+            """)
 
         rules = cur.fetchall()
 
@@ -471,12 +526,9 @@ def test_global_response(
     return {
         "test_mode": True,
         "message": p.message,
-        "normalized_message": normalize_text(
-            p.message
-        ),
+        "normalized_message": normalize_text(p.message),
         **result,
     }
-
 
 
 @router.post("", status_code=201)
@@ -503,6 +555,7 @@ def create_global_response(
                 handoff,
                 salesperson_id,
                 priority,
+                default_product_response,
                 active
 
             )
@@ -510,25 +563,35 @@ def create_global_response(
             VALUES (
                 %s, %s, %s, %s,
                 %s, %s, %s, %s,
-                %s, %s, %s, FALSE
+                %s, %s, %s, %s,
+                FALSE
             )
 
-            RETURNING id, name, active
+            RETURNING
+                id,
+                name,
+                active,
+                default_product_response
             """,
             (
                 p.name.strip(),
+
                 p.product_category.strip().lower()
                     or "general",
+
                 p.response_type,
                 p.match_type,
                 Jsonb(keywords),
                 p.reply.strip(),
                 p.media_asset_id,
+
                 (p.contact_tag or "").strip()
                     or None,
+
                 p.handoff,
                 p.salesperson_id,
                 p.priority,
+                p.default_product_response,
             ),
         )
 
@@ -620,7 +683,11 @@ def edit_global_response(
                 "Disable the rule before editing.",
             )
 
-        keywords = validate_global_rule(cur, p)
+        keywords = validate_global_rule(
+            cur,
+            p,
+            rule_id=rule_id,
+        )
 
         cur.execute(
             """
@@ -638,6 +705,7 @@ def edit_global_response(
                 handoff = %s,
                 salesperson_id = %s,
                 priority = %s,
+                default_product_response = %s,
                 updated_at = NOW()
 
             WHERE id = %s
@@ -645,25 +713,30 @@ def edit_global_response(
             RETURNING
                 id,
                 name,
-                active
+                active,
+                default_product_response
             """,
             (
                 p.name.strip(),
+
                 p.product_category.strip().lower()
                     or "general",
+
                 p.response_type,
                 p.match_type,
                 Jsonb(keywords),
                 p.reply.strip(),
                 p.media_asset_id,
+
                 (p.contact_tag or "").strip()
                     or None,
+
                 p.handoff,
                 p.salesperson_id,
                 p.priority,
+                p.default_product_response,
                 rule_id,
             ),
         )
 
         return cur.fetchone()
-
