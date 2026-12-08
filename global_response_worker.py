@@ -28,7 +28,6 @@ from marketing_inbox.actions import (
     KINDS,
 )
 
-
 logger = logging.getLogger("hytoma")
 
 
@@ -69,10 +68,7 @@ def enqueue_global_response(
     if not pilot_allowed(phone):
         return False
 
-    if lead and (
-        lead.get("bot_paused")
-        or lead.get("status") == "opted_out"
-    ):
+    if lead and (lead.get("bot_paused") or lead.get("status") == "opted_out"):
         return False
 
     # A global response is an inbound
@@ -98,8 +94,7 @@ def enqueue_global_response(
     if cur.fetchone():
         return False
 
-    cur.execute(
-        """
+    cur.execute("""
         SELECT *
 
         FROM global_response_rules
@@ -109,8 +104,7 @@ def enqueue_global_response(
         ORDER BY
             priority ASC,
             id ASC
-        """
-    )
+        """)
 
     rules = cur.fetchall()
 
@@ -124,10 +118,7 @@ def enqueue_global_response(
 
     rule_id = result["rule_id"]
 
-    rule = next(
-        r for r in rules
-        if r["id"] == rule_id
-    )
+    rule = next(r for r in rules if r["id"] == rule_id)
 
     cur.execute(
         """
@@ -472,10 +463,7 @@ def apply_global_contact_tag(job, rule):
 
             existing_tags = contact["tags"] or []
 
-            if any(
-                value.casefold() == tag.casefold()
-                for value in existing_tags
-            ):
+            if any(value.casefold() == tag.casefold() for value in existing_tags):
 
                 tag_status = "already_present"
 
@@ -532,8 +520,7 @@ def process_global_response_once():
     with db_connect() as conn:
         with conn.cursor() as cur:
 
-            cur.execute(
-                """
+            cur.execute("""
                 SELECT *
 
                 FROM global_response_jobs
@@ -547,8 +534,7 @@ def process_global_response_once():
                 FOR UPDATE SKIP LOCKED
 
                 LIMIT 1
-                """
-            )
+                """)
 
             job = cur.fetchone()
 
@@ -618,8 +604,7 @@ def process_global_response_once():
             if (
                 not rule
                 or not rule["active"]
-                or rule["updated_at"]
-                != job["rule_updated_at"]
+                or rule["updated_at"] != job["rule_updated_at"]
             ):
 
                 finish_global_job(
@@ -644,9 +629,7 @@ def process_global_response_once():
             if kind == "text":
 
                 if not body or len(body) > 4096:
-                    raise ValueError(
-                        "Invalid text response"
-                    )
+                    raise ValueError("Invalid text response")
 
                 payload["text"] = {
                     "body": body,
@@ -659,32 +642,23 @@ def process_global_response_once():
                 "video",
             }:
 
-                if (
-                    not rule["content"]
-                    or len(body) > 1024
-                ):
-                    raise ValueError(
-                        "Invalid media response"
-                    )
+                if not rule["content"] or len(body) > 1024:
+                    raise ValueError("Invalid media response")
 
                 attachment = UploadFile(
-                    file=BytesIO(
-                        bytes(rule["content"])
-                    ),
+                    file=BytesIO(bytes(rule["content"])),
                     filename=rule["filename"],
-                    headers=Headers({
-                        "content-type": rule["mime"],
-                    }),
+                    headers=Headers(
+                        {
+                            "content-type": rule["mime"],
+                        }
+                    ),
                 )
 
-                name, mime, data = read_file(
-                    attachment
-                )
+                name, mime, data = read_file(attachment)
 
                 if KINDS.get(mime) != kind:
-                    raise ValueError(
-                        "Attachment type mismatch"
-                    )
+                    raise ValueError("Attachment type mismatch")
 
                 media_id = upload(
                     name,
@@ -706,9 +680,7 @@ def process_global_response_once():
 
             else:
 
-                raise ValueError(
-                    "Unsupported response type"
-                )
+                raise ValueError("Unsupported response type")
 
             # 4. Recheck eligibility immediately
             # before the final Meta send.
@@ -751,23 +723,19 @@ def process_global_response_once():
 
                 return True
 
-            # 5. Send exactly one API request.
+                # 5. Send exactly one API request.
             # Do not automatically retry
             # uncertain message sends.
 
             try:
 
-                result = send_whatsapp_payload(
-                    payload
-                )
+                result = send_whatsapp_payload(payload)
 
                 wamid = result["messages"][0]["id"]
 
                 if not wamid:
 
-                    raise RuntimeError(
-                        "Missing WhatsApp message ID"
-                    )
+                    raise RuntimeError("Missing WhatsApp message ID")
 
             except Exception as exc:
 
@@ -777,112 +745,103 @@ def process_global_response_once():
                         requests.HTTPError,
                     )
                     and exc.response is not None
-                    and 400
-                    <= exc.response.status_code
-                    < 500
+                    and 400 <= exc.response.status_code < 500
                 )
 
-                            # 6. Record Meta acceptance.
-
-                recorded = record_global_acceptance(
-                    job,
-                    rule,
-                    wamid,
-                )
-
-                if not recorded:
-
-                    logger.warning(
-                        "Accepted response requires review: job=%s",
-                        job_id,
-                    )
-
-                    return True
-
-                logger.info(
-                    "Global response accepted: job=%s rule=%s",
+                finish_global_job(
                     job_id,
-                    job["rule_id"],
+                    "failed" if rejected else "unknown",
+                    "meta_rejected" if rejected else "meta_send_uncertain",
                 )
 
-            # 7. Apply CRM tag separately.
-            # Never retry a successful WhatsApp send
-            # just because CRM tagging fails.
-
-                try:
-
-                    tag_status = apply_global_contact_tag(
-                        job,
-                        rule,
-                    )
-
-                    logger.info(
-                        "Global response tagging: job=%s status=%s",
-                        job_id,
-                        tag_status,
-                    )
-
-                except Exception:
-
-                    logger.exception(
-                        "Global response tagging failed: job=%s",
-                        job_id,
-                    )
-
-                    try:
-
-                        with db_connect() as conn, conn.cursor() as cur:
-
-                            cur.execute(
-                                """
-                                UPDATE global_response_jobs
-
-                                SET tag_status = 'failed'
-
-                                WHERE id = %s
-
-                                AND state = 'accepted'
-                                """,
-                                (job_id,),
-                            )
-
-                    except Exception:
-
-                        logger.exception(
-                            "Unable to record tagging failure: job=%s",
-                            job_id,
-                        )
+                logger.warning(
+                    "Global response send failed: job=%s",
+                    job_id,
+                )
 
                 return True
 
             # 6. Record Meta acceptance.
 
-            finish_global_job(
-                job_id,
-                "accepted",
-                wamid=wamid,
+            recorded = record_global_acceptance(
+                job,
+                rule,
+                wamid,
             )
 
+            if not recorded:
+
+                logger.warning(
+                    "Accepted response requires review: job=%s",
+                    job_id,
+                )
+
+                return True
+
             logger.info(
-                "Global response accepted: "
-                "job=%s rule=%s",
+                "Global response accepted: job=%s rule=%s",
                 job_id,
                 job["rule_id"],
             )
+
+            # 7. Apply CRM tag separately.
+            # Never retry a successful WhatsApp send
+            # just because CRM tagging fails.
+
+            try:
+
+                tag_status = apply_global_contact_tag(
+                    job,
+                    rule,
+                )
+
+                logger.info(
+                    "Global response tagging: job=%s status=%s",
+                    job_id,
+                    tag_status,
+                )
+
+            except Exception:
+
+                logger.exception(
+                    "Global response tagging failed: job=%s",
+                    job_id,
+                )
+
+                try:
+
+                    with db_connect() as conn, conn.cursor() as cur:
+
+                        cur.execute(
+                            """
+                            UPDATE global_response_jobs
+
+                            SET tag_status = 'failed'
+
+                            WHERE id = %s
+
+                              AND state = 'accepted'
+                            """,
+                            (job_id,),
+                        )
+
+                except Exception:
+
+                    logger.exception(
+                        "Unable to record tagging failure: job=%s",
+                        job_id,
+                    )
 
             return True
 
     except Exception:
 
         logger.exception(
-            "Global response processing error: "
-            "job=%s",
+            "Global response processing error: job=%s",
             job_id,
         )
 
-        # Conservative handling: if processing
-        # stopped unexpectedly, never resend
-        # the same job automatically.
+        # Never resend an uncertain job automatically.
 
         finish_global_job(
             job_id,
@@ -898,8 +857,7 @@ def recover_stale_global_jobs():
     with db_connect() as conn:
         with conn.cursor() as cur:
 
-            cur.execute(
-                """
+            cur.execute("""
                 UPDATE global_response_jobs
 
                 SET
@@ -912,7 +870,6 @@ def recover_stale_global_jobs():
 
                 AND updated_at <
                     NOW() - INTERVAL '10 minutes'
-                """
-            )
+                """)
 
             return cur.rowcount
