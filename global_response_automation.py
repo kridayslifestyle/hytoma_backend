@@ -4,10 +4,14 @@ import unicodedata
 
 from typing import Literal
 
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
 from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
+    Query,
 )
 
 from pydantic import BaseModel, Field
@@ -527,6 +531,411 @@ def list_global_responses():
             "media_assets": media_assets,
         }
 
+# =====================================================
+# GLOBAL RESPONSE ANALYTICS
+# =====================================================
+
+@router.get("/analytics")
+def global_response_analytics(
+    start: date | None = Query(None),
+    end: date | None = Query(None),
+):
+
+    ist = ZoneInfo("Asia/Kolkata")
+
+    today = datetime.now(ist).date()
+
+    end_date = end or today
+
+    start_date = start or (
+        end_date - timedelta(days=29)
+    )
+
+    if start_date > end_date:
+
+        raise HTTPException(
+            422,
+            "Start date cannot be after end date.",
+        )
+
+    if end_date > today:
+
+        raise HTTPException(
+            422,
+            "End date cannot be in the future.",
+        )
+
+    if (end_date - start_date).days > 365:
+
+        raise HTTPException(
+            422,
+            "Select a date range of up to 366 days.",
+        )
+
+    start_at = datetime.combine(
+        start_date,
+        time.min,
+        tzinfo=ist,
+    )
+
+    # Include the entire selected end date.
+
+    end_at = datetime.combine(
+        end_date + timedelta(days=1),
+        time.min,
+        tzinfo=ist,
+    )
+
+    params = (start_at, end_at)
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        # 1. Overall statistics.
+
+        cur.execute(
+            """
+            SELECT
+
+                COUNT(*) AS total_enquiries,
+
+                COUNT(DISTINCT phone)
+                    AS unique_customers,
+
+                COUNT(*) FILTER (
+                    WHERE state = 'accepted'
+                ) AS accepted,
+
+                COUNT(*) FILTER (
+                    WHERE state = 'failed'
+                ) AS failed,
+
+                COUNT(*) FILTER (
+                    WHERE state = 'skipped'
+                ) AS skipped,
+
+                COUNT(*) FILTER (
+                    WHERE state = 'unknown'
+                ) AS unknown,
+
+                COUNT(*) FILTER (
+                    WHERE state IN ('pending', 'sending')
+                ) AS pending,
+
+                COUNT(*) FILTER (
+                    WHERE state = 'accepted'
+                      AND tag_status = 'applied'
+                ) AS tags_applied,
+
+                COUNT(*) FILTER (
+                    WHERE state = 'accepted'
+                      AND tag_status = 'already_present'
+                ) AS tags_already_present,
+
+                COUNT(*) FILTER (
+                    WHERE state = 'accepted'
+                      AND tag_status = 'failed'
+                ) AS tagging_failed
+
+            FROM global_response_jobs
+
+            WHERE created_at >= %s
+
+              AND created_at < %s
+            """,
+            params,
+        )
+
+        summary = cur.fetchone()
+
+        # 2. Product category breakdown.
+        # Older jobs use the current rule category
+        # when an original snapshot is unavailable.
+
+        cur.execute(
+            """
+            SELECT
+
+                COALESCE(
+                    j.product_category_snapshot,
+                    r.product_category,
+                    'unknown'
+                ) AS product_category,
+
+                COUNT(*) AS enquiries,
+
+                COUNT(DISTINCT j.phone)
+                    AS unique_customers,
+
+                COUNT(*) FILTER (
+                    WHERE j.state = 'accepted'
+                ) AS accepted
+
+            FROM global_response_jobs j
+
+            LEFT JOIN global_response_rules r
+                ON r.id = j.rule_id
+
+            WHERE j.created_at >= %s
+
+              AND j.created_at < %s
+
+            GROUP BY 1
+
+            ORDER BY enquiries DESC,
+                     product_category ASC
+            """,
+            params,
+        )
+
+        products = cur.fetchall()
+
+        # 3. Accepted response media breakdown.
+
+        cur.execute(
+            """
+            SELECT
+
+                COALESCE(
+                    response_type_snapshot,
+                    'unknown'
+                ) AS response_type,
+
+                COUNT(*) AS total
+
+            FROM global_response_jobs
+
+            WHERE created_at >= %s
+
+              AND created_at < %s
+
+              AND state = 'accepted'
+
+            GROUP BY 1
+
+            ORDER BY total DESC
+            """,
+            params,
+        )
+
+        response_types = cur.fetchall()
+
+        # 4. Contact tagging results.
+
+        cur.execute(
+            """
+            SELECT
+
+                COALESCE(
+                    tag_status,
+                    'not_recorded'
+                ) AS tag_status,
+
+                COUNT(*) AS total
+
+            FROM global_response_jobs
+
+            WHERE created_at >= %s
+
+              AND created_at < %s
+
+              AND state = 'accepted'
+
+            GROUP BY 1
+
+            ORDER BY total DESC
+            """,
+            params,
+        )
+
+        tagging = cur.fetchall()
+
+        # 5. Individual workflow performance.
+
+        cur.execute(
+            """
+            SELECT
+
+                j.rule_id,
+
+                COALESCE(
+                    j.rule_name_snapshot,
+                    r.name,
+                    'Unknown rule'
+                ) AS rule_name,
+
+                COUNT(*) AS enquiries,
+
+                COUNT(DISTINCT j.phone)
+                    AS unique_customers,
+
+                COUNT(*) FILTER (
+                    WHERE j.state = 'accepted'
+                ) AS accepted,
+
+                COUNT(*) FILTER (
+                    WHERE j.state = 'failed'
+                ) AS failed,
+
+                COUNT(*) FILTER (
+                    WHERE j.state = 'skipped'
+                ) AS skipped,
+
+                COUNT(*) FILTER (
+                    WHERE j.state = 'unknown'
+                ) AS unknown,
+
+                COUNT(*) FILTER (
+                    WHERE j.state IN ('pending', 'sending')
+                ) AS pending
+
+            FROM global_response_jobs j
+
+            LEFT JOIN global_response_rules r
+
+                ON r.id = j.rule_id
+
+            WHERE j.created_at >= %s
+
+              AND j.created_at < %s
+
+            GROUP BY 1, 2
+
+            ORDER BY enquiries DESC,
+                     j.rule_id ASC
+            """,
+            params,
+        )
+
+        workflows = cur.fetchall()
+
+        # 6. Recent automated response activity.
+
+        cur.execute(
+            """
+            SELECT
+
+                j.id,
+
+                j.phone,
+
+                c.name AS contact_name,
+
+                e.message_text AS customer_message,
+
+                COALESCE(
+                    j.rule_name_snapshot,
+                    r.name,
+                    'Unknown rule'
+                ) AS rule_name,
+
+                j.response_type_snapshot
+                    AS response_type,
+
+                j.state,
+
+                j.contact_tag_snapshot
+                    AS contact_tag,
+
+                j.tag_status,
+
+                j.created_at
+
+            FROM global_response_jobs j
+
+            LEFT JOIN global_response_rules r
+
+                ON r.id = j.rule_id
+
+            LEFT JOIN contacts c
+
+                ON c.phone = j.phone
+
+            LEFT JOIN inbound_events e
+
+                ON e.message_id = j.inbound_message_id
+
+            WHERE j.created_at >= %s
+
+              AND j.created_at < %s
+
+            ORDER BY j.created_at DESC,
+                     j.id DESC
+
+            LIMIT 20
+            """,
+            params,
+        )
+
+        recent_activity = cur.fetchall()
+
+        # 7. Daily enquiry trend.
+        # Return days with activity; frontend fills missing days.
+
+        cur.execute(
+            """
+            SELECT
+
+                (
+                    created_at AT TIME ZONE 'Asia/Kolkata'
+                )::date AS day,
+
+                COUNT(*) AS enquiries,
+
+                COUNT(*) FILTER (
+                    WHERE state = 'accepted'
+                ) AS accepted
+
+            FROM global_response_jobs
+
+            WHERE created_at >= %s
+
+              AND created_at < %s
+
+            GROUP BY 1
+
+            ORDER BY day ASC
+            """,
+            params,
+        )
+
+        daily = cur.fetchall()
+
+    total = summary["total_enquiries"]
+
+    accepted = summary["accepted"]
+
+    accepted_rate = round(
+        accepted * 100 / total,
+        1,
+    ) if total else 0
+
+    return {
+
+        "date_range": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat(),
+            "timezone": "Asia/Kolkata",
+        },
+
+        "summary": {
+            **summary,
+            "accepted_rate": accepted_rate,
+        },
+
+        "products": products,
+
+        "response_types": response_types,
+
+        "tagging": tagging,
+
+        "workflows": workflows,
+
+        "recent_activity": recent_activity,
+
+        "daily": daily,
+    }
+
+    
 
 @router.post("/test")
 def test_global_response(
