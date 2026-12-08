@@ -331,6 +331,197 @@ def global_block_reason(cur, job):
     return None
 
 
+def record_global_acceptance(job, rule, wamid):
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute(
+            """
+            UPDATE global_response_jobs
+
+            SET
+                state = 'accepted',
+                error_summary = NULL,
+                whatsapp_message_id = %s,
+
+                rule_name_snapshot = %s,
+                response_type_snapshot = %s,
+                product_category_snapshot = %s,
+                media_filename_snapshot = %s,
+                contact_tag_snapshot = %s,
+
+                tag_status = 'pending',
+
+                updated_at = NOW()
+
+            WHERE id = %s
+
+              AND state = 'sending'
+
+            RETURNING id
+            """,
+            (
+                wamid,
+                rule["name"],
+                rule["response_type"],
+                rule["product_category"],
+                rule.get("filename"),
+                rule.get("contact_tag"),
+                job["id"],
+            ),
+        )
+
+        return bool(cur.fetchone())
+
+
+def apply_global_contact_tag(job, rule):
+
+    phone = job["phone"]
+
+    tag = (rule.get("contact_tag") or "").strip()
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        # Recheck opt-out status before changing CRM data.
+
+        cur.execute(
+            """
+            SELECT 1
+
+            FROM leads
+
+            WHERE phone = %s
+
+              AND status = 'opted_out'
+
+            LIMIT 1
+            """,
+            (phone,),
+        )
+
+        blocked = bool(cur.fetchone())
+
+        if not blocked:
+
+            # Create a contact if one does not already exist.
+            # This does NOT grant marketing consent.
+
+            cur.execute(
+                """
+                INSERT INTO contacts (
+                    phone,
+                    source,
+                    contact_type,
+                    consent_status
+                )
+
+                VALUES (
+                    %s,
+                    'crm',
+                    'unclassified',
+                    'pending'
+                )
+
+                ON CONFLICT (phone)
+
+                DO NOTHING
+                """,
+                (phone,),
+            )
+
+            cur.execute(
+                """
+                SELECT
+                    id,
+                    tags,
+                    consent_status,
+                    archived_at
+
+                FROM contacts
+
+                WHERE phone = %s
+
+                FOR UPDATE
+                """,
+                (phone,),
+            )
+
+            contact = cur.fetchone()
+
+        else:
+
+            contact = None
+
+        if (
+            not contact
+            or contact["archived_at"]
+            or contact["consent_status"] == "opted_out"
+        ):
+
+            tag_status = "contact_blocked"
+
+        elif not tag:
+
+            tag_status = "not_configured"
+
+        elif len(tag) > 80 or "," in tag:
+
+            tag_status = "invalid_tag"
+
+        else:
+
+            existing_tags = contact["tags"] or []
+
+            if any(
+                value.casefold() == tag.casefold()
+                for value in existing_tags
+            ):
+
+                tag_status = "already_present"
+
+            elif len(existing_tags) >= 20:
+
+                tag_status = "tag_limit_reached"
+
+            else:
+
+                cur.execute(
+                    """
+                    UPDATE contacts
+
+                    SET
+                        tags = array_append(tags, %s),
+                        updated_at = NOW()
+
+                    WHERE id = %s
+                    """,
+                    (
+                        tag,
+                        contact["id"],
+                    ),
+                )
+
+                tag_status = "applied"
+
+        cur.execute(
+            """
+            UPDATE global_response_jobs
+
+            SET tag_status = %s
+
+            WHERE id = %s
+
+              AND state = 'accepted'
+            """,
+            (
+                tag_status,
+                job["id"],
+            ),
+        )
+
+    return tag_status
+
+
 def process_global_response_once():
 
     if not global_response_enabled():
@@ -591,19 +782,76 @@ def process_global_response_once():
                     < 500
                 )
 
-                finish_global_job(
-                    job_id,
-                    "failed" if rejected
-                    else "unknown",
-                    "meta_rejected" if rejected
-                    else "meta_send_uncertain",
+                            # 6. Record Meta acceptance.
+
+                recorded = record_global_acceptance(
+                    job,
+                    rule,
+                    wamid,
                 )
 
-                logger.warning(
-                    "Global response send failed: "
-                    "job=%s",
+                if not recorded:
+
+                    logger.warning(
+                        "Accepted response requires review: job=%s",
+                        job_id,
+                    )
+
+                    return True
+
+                logger.info(
+                    "Global response accepted: job=%s rule=%s",
                     job_id,
+                    job["rule_id"],
                 )
+
+            # 7. Apply CRM tag separately.
+            # Never retry a successful WhatsApp send
+            # just because CRM tagging fails.
+
+                try:
+
+                    tag_status = apply_global_contact_tag(
+                        job,
+                        rule,
+                    )
+
+                    logger.info(
+                        "Global response tagging: job=%s status=%s",
+                        job_id,
+                        tag_status,
+                    )
+
+                except Exception:
+
+                    logger.exception(
+                        "Global response tagging failed: job=%s",
+                        job_id,
+                    )
+
+                    try:
+
+                        with db_connect() as conn, conn.cursor() as cur:
+
+                            cur.execute(
+                                """
+                                UPDATE global_response_jobs
+
+                                SET tag_status = 'failed'
+
+                                WHERE id = %s
+
+                                AND state = 'accepted'
+                                """,
+                                (job_id,),
+                            )
+
+                    except Exception:
+
+                        logger.exception(
+                            "Unable to record tagging failure: job=%s",
+                            job_id,
+                        )
 
                 return True
 

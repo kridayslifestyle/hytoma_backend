@@ -174,6 +174,35 @@ def initialize_global_response_automation():
 
             );
 
+            ALTER TABLE global_response_jobs
+
+            ADD COLUMN IF NOT EXISTS
+                rule_name_snapshot TEXT,
+
+            ADD COLUMN IF NOT EXISTS
+                response_type_snapshot TEXT,
+
+            ADD COLUMN IF NOT EXISTS
+                product_category_snapshot TEXT,
+
+            ADD COLUMN IF NOT EXISTS
+                media_filename_snapshot TEXT,
+
+            ADD COLUMN IF NOT EXISTS
+                contact_tag_snapshot TEXT,
+
+            ADD COLUMN IF NOT EXISTS
+                tag_status TEXT;
+
+
+            CREATE INDEX IF NOT EXISTS
+                global_response_jobs_history_idx
+
+            ON global_response_jobs (
+                phone,
+                created_at DESC
+            );
+
             CREATE INDEX IF NOT EXISTS
                 global_response_jobs_pending_idx
 
@@ -575,19 +604,13 @@ def create_global_response(
             """,
             (
                 p.name.strip(),
-
-                p.product_category.strip().lower()
-                    or "general",
-
+                p.product_category.strip().lower() or "general",
                 p.response_type,
                 p.match_type,
                 Jsonb(keywords),
                 p.reply.strip(),
                 p.media_asset_id,
-
-                (p.contact_tag or "").strip()
-                    or None,
-
+                (p.contact_tag or "").strip() or None,
                 p.handoff,
                 p.salesperson_id,
                 p.priority,
@@ -718,19 +741,13 @@ def edit_global_response(
             """,
             (
                 p.name.strip(),
-
-                p.product_category.strip().lower()
-                    or "general",
-
+                p.product_category.strip().lower() or "general",
                 p.response_type,
                 p.match_type,
                 Jsonb(keywords),
                 p.reply.strip(),
                 p.media_asset_id,
-
-                (p.contact_tag or "").strip()
-                    or None,
-
+                (p.contact_tag or "").strip() or None,
                 p.handoff,
                 p.salesperson_id,
                 p.priority,

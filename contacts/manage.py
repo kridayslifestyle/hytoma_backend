@@ -467,3 +467,101 @@ def history(
 
         "has_more": len(rows) > limit
     }
+
+# =====================================================
+# INDIVIDUAL CONTACT GLOBAL RESPONSE HISTORY
+# =====================================================
+
+@router.get("/{contact_id}/global-response-history")
+def global_response_history(
+    contact_id: int,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+):
+
+    with db_connect() as conn, conn.cursor() as cur:
+
+        cur.execute(
+            """
+            SELECT
+                id,
+                name,
+                phone,
+                archived_at
+
+            FROM contacts
+
+            WHERE id = %s
+            """,
+            (contact_id,),
+        )
+
+        contact = cur.fetchone()
+
+        if not contact:
+
+            raise HTTPException(
+                404,
+                "Contact not found.",
+            )
+
+        cur.execute(
+            """
+            SELECT
+                j.id,
+                j.rule_id,
+                j.inbound_message_id,
+
+                j.rule_name_snapshot AS rule_name,
+
+                j.product_category_snapshot
+                    AS product_category,
+
+                j.response_type_snapshot
+                    AS response_type,
+
+                j.media_filename_snapshot
+                    AS media_filename,
+
+                j.contact_tag_snapshot
+                    AS contact_tag,
+
+                j.tag_status,
+                j.state,
+                j.error_summary,
+                j.whatsapp_message_id,
+
+                e.message_text AS customer_message,
+
+                j.created_at,
+                j.updated_at
+
+            FROM global_response_jobs j
+
+            JOIN inbound_events e
+
+                ON e.message_id =
+                    j.inbound_message_id
+
+            WHERE j.phone = %s
+
+            ORDER BY
+                j.created_at DESC,
+                j.id DESC
+
+            LIMIT %s OFFSET %s
+            """,
+            (
+                contact["phone"],
+                limit + 1,
+                offset,
+            ),
+        )
+
+        rows = cur.fetchall()
+
+    return {
+        "contact": contact,
+        "responses": rows[:limit],
+        "has_more": len(rows) > limit,
+    }
