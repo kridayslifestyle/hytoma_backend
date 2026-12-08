@@ -65,6 +65,18 @@ def enqueue_global_response(
 
     phone = event["phone"]
 
+    # Give active chatbot qualification first priority.
+
+    if lead and lead.get("status") == "screening":
+
+        return False
+
+    # Preserve qualification for new Meta ad leads.
+
+    if not lead and event.get("ad_id"):
+
+        return False
+
     if not pilot_allowed(phone):
         return False
 
@@ -215,6 +227,9 @@ def global_block_reason(cur, job):
         if lead["status"] == "opted_out":
             return "lead_opted_out"
 
+        if lead["status"] == "screening":
+            return "qualification_in_progress"
+
     cur.execute(
         """
         SELECT 1
@@ -263,6 +278,8 @@ def global_block_reason(cur, job):
     )
 
     event = cur.fetchone()
+
+   
 
     if not event or event["eligible"] is not True:
         return "reply_window_or_job_expired"
