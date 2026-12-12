@@ -93,6 +93,11 @@ def initialize_campaigns():
                 prepare=False,
             )
 
+            cur.execute("""
+                ALTER TABLE marketing_campaigns
+                ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ
+            """)
+
 
 # --------------------------------------------------
 # Request Models
@@ -527,6 +532,8 @@ def list_campaigns(
 
                 FROM marketing_campaigns c
 
+                WHERE c.deleted_at IS NULL
+
                 ORDER BY c.id DESC
 
                 LIMIT %s OFFSET %s
@@ -762,18 +769,65 @@ def delete_campaign(campaign_id: int):
 
     with db_connect() as conn, conn.cursor() as cur:
 
-        lock_unused_draft(cur, campaign_id)
-
-        clear_archive(cur, campaign_id)
+        # Lock the campaign to coordinate with the sender
+        # and scheduler before deleting it.
 
         cur.execute("""
-            DELETE FROM campaign_recipients
-            WHERE campaign_id=%s
+            SELECT status, deleted_at
+            FROM marketing_campaigns
+            WHERE id=%s
+            FOR UPDATE
         """, (campaign_id,))
 
+        campaign = cur.fetchone()
+
+        if not campaign:
+            raise HTTPException(
+                404,
+                "Campaign not found.",
+            )
+
+        if campaign["deleted_at"] is not None:
+            raise HTTPException(
+                404,
+                "Campaign has already been deleted.",
+            )
+
+        # Never delete campaigns that could still be sent.
+
+        if campaign["status"] in (
+            "scheduled",
+            "running",
+            "paused",
+        ):
+            raise HTTPException(
+                409,
+                "Cancel or stop this campaign before deleting it.",
+            )
+
+        # Extra protection against an in-progress recipient send.
+
         cur.execute("""
-            DELETE FROM marketing_campaigns
+            SELECT 1
+            FROM campaign_recipients
+            WHERE campaign_id=%s
+            AND send_status='sending'
+            LIMIT 1
+        """, (campaign_id,))
+
+        if cur.fetchone():
+            raise HTTPException(
+                409,
+                "A recipient message is currently being processed. Try again later.",
+            )
+
+        # Soft delete: preserve all campaign and delivery history.
+
+        cur.execute("""
+            UPDATE marketing_campaigns
+            SET deleted_at=NOW()
             WHERE id=%s
+            AND deleted_at IS NULL
         """, (campaign_id,))
 
     return {"deleted": True}

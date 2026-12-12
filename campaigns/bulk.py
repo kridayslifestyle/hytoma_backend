@@ -802,6 +802,8 @@ def process_campaign_once():
 
                 WHERE status='scheduled'
 
+                AND deleted_at IS NULL
+
                 AND scheduled_at <
                     NOW() - INTERVAL '15 minutes'
             """)
@@ -818,6 +820,7 @@ def process_campaign_once():
                 WHERE status='scheduled'
                 AND scheduled_at <= NOW()
                 AND send_mode=%s
+                AND deleted_at IS NULL
 
             """,
                 (mode,),
