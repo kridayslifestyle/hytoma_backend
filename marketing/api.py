@@ -90,7 +90,7 @@ class CreateTemplateRequest(BaseModel):
 
     media_handle: str | None = Field(
         default=None,
-        max_length=2048,
+        max_length=20000,
     )
 
 
