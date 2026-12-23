@@ -4,6 +4,9 @@
 import os
 import re
 from urllib.parse import urlsplit
+import logging
+logger = logging.getLogger("hytoma.marketing")
+
 
 import requests
 from dotenv import load_dotenv
@@ -389,6 +392,21 @@ def create_marketing_template(
         timeout=30,
     )
 
-    response.raise_for_status()
+    if not response.ok:
+
+        try:
+            meta_error = response.json()
+        except ValueError:
+            meta_error = response.text[:4000]
+
+        logger.error(
+            "Meta template submission failed | HTTP %s | Response: %s",
+            response.status_code,
+            meta_error,
+        )
+
+        raise RuntimeError(
+            f"Meta template submission failed: {meta_error}"
+        )
 
     return response.json()
